@@ -64,7 +64,7 @@ pub(crate) async fn checkpoint(history: &[ChatMessage]) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) async fn commit_steer(event: &str, history: &[ChatMessage]) -> anyhow::Result<()> {
+pub(crate) async fn commit_steer(event: &str, history: &[ChatMessage], group: bool) -> anyhow::Result<()> {
     if let Ok(run) = TASK_RUN.try_with(Arc::clone) {
         let input = history
             .last()
@@ -80,6 +80,9 @@ pub(crate) async fn commit_steer(event: &str, history: &[ChatMessage]) -> anyhow
         commit_input(&home(), &run.room, event, &run.session)
             .await
             .map_err(anyhow::Error::msg)?;
+        if group {
+            return Ok(());
+        }
         let control = rpc(
             json!({"action":"matrix.message.claim","event_key":digest(&json!([run.room,event]))}),
         )
@@ -405,7 +408,7 @@ fn append_assignment(
 }
 
 impl Run {
-    fn progress_run_id(&self) -> String {
+    pub(crate) fn progress_run_id(&self) -> String {
         format!("openhuman:{}:{}:{}", self.room, digest(&self.scope), self.identity["generation"])
     }
     async fn new(

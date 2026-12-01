@@ -62,6 +62,7 @@ jobs:
           cp patches/session_receipts.rs native/src/openhuman/channels/session_receipts.rs
           cp patches/task_coordination.rs native/src/openhuman/channels/task_coordination.rs
           cp patches/task_recovery.rs native/src/openhuman/channels/task_recovery.rs
+          cp patches/group_controls.rs native/src/openhuman/channels/matrix_group_controls.rs
           mkdir -p native/src/openhuman/channels/providers/matrix
           cp patches/worker_matrix.rs native/src/openhuman/channels/providers/matrix/worker_sync.rs
           cp patches/task_protocol.rs native/src/openhuman/channels/task_protocol.rs

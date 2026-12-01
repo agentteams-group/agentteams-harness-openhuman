@@ -1139,11 +1139,13 @@ new file mode 100644
 index 0000000..bd28722
 --- /dev/null
 +++ b/src/openhuman/channels/matrix_direct.rs
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,215 @@
 +//! Run-scoped controls for verified human/agent Matrix direct conversations.
 +#[cfg(test)]
 +#[path = "matrix_direct_tests.rs"]
 +mod tests;
++#[path = "matrix_group_controls.rs"]
++mod group_controls;
 +use super::traits::ChannelMessage;
 +use crate::openhuman::agent::harness::run_queue::{QueueMode, QueuedMessage, RunQueue};
 +use crate::openhuman::inference::provider::ChatMessage;
@@ -1165,6 +1167,7 @@ index 0000000..bd28722
 +    pub done: CancellationToken,
 +    pub queue: Arc<RunQueue>,
 +    pub delivered: Mutex<Vec<String>>,
++    pub group: group_controls::GroupControls,
 +    seen: Mutex<HashSet<String>>,
 +    admission: tokio::sync::Mutex<bool>,
 +    transport: Mutex<Option<tokio::sync::mpsc::Sender<ChannelMessage>>>,
@@ -1193,6 +1196,7 @@ index 0000000..bd28722
 +        done: CancellationToken::new(),
 +        queue: RunQueue::new(),
 +        delivered: Mutex::new(Vec::new()),
++        group: group_controls::GroupControls::default(),
 +        seen: Mutex::new(HashSet::new()),
 +        admission: tokio::sync::Mutex::new(true),
 +        transport: Mutex::new(None),
@@ -1225,7 +1229,8 @@ index 0000000..bd28722
 +) -> anyhow::Result<()> {
 +    if let Some(run) = current() {
 +        crate::openhuman::channels::task_recovery::checkpoint(history).await?;
-+        crate::openhuman::channels::task_recovery::commit_steer(event, history).await?;
++        crate::openhuman::channels::task_recovery::commit_steer(event, history, run.group.enabled()).await?;
++        run.group.delivered(event).await;
 +        run.delivered.lock().unwrap().push(text.to_owned());
 +    }
 +    Ok(())
@@ -1260,7 +1265,7 @@ index 0000000..bd28722
 +        true
 +    }
 +    pub async fn status(&self, status: &str) {
-+        if self.assistant {
++        if self.assistant || self.group.enabled() {
 +            return;
 +        }
 +        let body = match status {
@@ -1293,7 +1298,11 @@ index 0000000..bd28722
 +            let Some(previous) = previous else { break };
 +            previous.done.cancelled().await;
 +        }
-+        self.status("running").await;
++        if self.group.enabled() {
++            self.group.start(self).await;
++        } else {
++            self.status("running").await;
++        }
 +    }
 +
 +    pub async fn finish(&self) {
@@ -1301,9 +1310,13 @@ index 0000000..bd28722
 +        *open = false;
 +        let remaining = self.queue.drain_steers().await;
 +        drop(open);
++        if self.group.enabled() {
++            let ids = remaining.iter().map(|message| message.client_id.clone()).collect::<Vec<_>>();
++            self.group.finish(self, &ids).await;
++        }
 +        // Managed inputs stay pending in the durable Matrix feed until their
 +        // native source is committed. Ordinary installs own their local handoff.
-+        if !super::task_recovery::enabled() && !self.cancel.is_cancelled() {
++        if !self.group.enabled() && !super::task_recovery::enabled() && !self.cancel.is_cancelled() {
 +            let transport = self.transport.lock().unwrap().clone();
 +            if let Some(tx) = transport {
 +                for message in remaining {
