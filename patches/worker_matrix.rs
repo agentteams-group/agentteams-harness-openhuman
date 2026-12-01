@@ -39,8 +39,10 @@ pub(super) async fn admit(
     if crate::openhuman::channels::task_recovery::route_task_message(&record).await? {
         return Ok(());
     }
+    let group = !direct && rpc(json!({"action":"matrix.group.room","room_id":room.room_id().as_str()}))
+        .await.is_ok_and(|result| result == true);
     admit_message(client, &record, key, tx, body, || {
-        if direct {
+        if direct || group {
             crate::openhuman::channels::matrix_direct::register(
                 room.clone(),
                 record["event_id"].as_str().unwrap_or_default().to_owned(),
@@ -52,6 +54,7 @@ pub(super) async fn admit(
                 record["event_id"].as_str().unwrap_or_default(),
             ) {
                 run.set_transport(tx.clone());
+                run.group.enabled.store(group, std::sync::atomic::Ordering::Release);
             }
         }
     })
