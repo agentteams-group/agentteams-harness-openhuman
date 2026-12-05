@@ -138,3 +138,23 @@ def test_generated_native_turn_budget_leaves_work_time_after_human_approval(tmp_
     config = tomllib.loads((tmp_path / 'config.toml').read_text())
     assert config['channels_config']['message_timeout_secs'] >= 300 + 600
     assert config['channels_config']['matrix']['room_id'] == '!room:test'
+
+
+def test_manager_reads_controller_native_config_with_role_record(tmp_path):
+    native = tmp_path / 'openclaw.json'
+    native.write_text(json.dumps({'channels': {'matrix': {'userId': '@manager:test'}}}))
+    (tmp_path / 'runtime').mkdir()
+    (tmp_path / 'runtime/runtime.yaml').write_text(yaml.safe_dump({
+        'kind': 'MemberRuntimeConfig', 'member': {'runtimeName': 'manager', 'role': 'manager'},
+    }))
+    start = source.index('OPENCLAW_JSON=')
+    end = source.index('\nif [ -f "${OPENCLAW_JSON}" ]', start)
+    result = subprocess.run(['bash', '-ec', source[start:end] + '\nprintf "%s" "$OPENCLAW_JSON"'],
+                            env={**os.environ, 'WORKSPACE': str(tmp_path), 'AGENTTEAMS_AGENT_ROLE': 'manager'},
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == str(native)
+
+def test_manager_refresh_reuses_the_startup_prompt_writer():
+    refresh = source.split('# Remote → Local:', 1)[1].split('else', 1)[0]
+    assert 'write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"' in refresh
