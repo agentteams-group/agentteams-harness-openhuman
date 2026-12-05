@@ -408,6 +408,10 @@ fn append_assignment(
 }
 
 impl Run {
+    pub(crate) fn group_task_identity(&self) -> Option<&Value> {
+        (!self.message()).then_some(&self.identity)
+    }
+
     pub(crate) fn progress_run_id(&self) -> String {
         format!("openhuman:{}:{}:{}", self.room, digest(&self.scope), self.identity["generation"])
     }
@@ -1124,6 +1128,12 @@ async fn scan(
         bind_protocol_source(&id, &task, own);
         super::task_protocol::register_recovered(&id, json!({"agent_matrix_user_id":own}));
         RUNS.lock().unwrap().insert(id.clone(), run.clone());
+        if let Some(matrix_room) = client.get_room(&room_id) {
+            super::matrix_direct::register(matrix_room, id.clone(), own.to_owned(), Vec::new(), Vec::new());
+            if let Some(control) = super::matrix_direct::get(&id) {
+                control.group.enabled.store(true, Ordering::Release);
+            }
+        }
         let input = ChannelMessage {
             id: id.clone(),
             sender: own.to_owned(),
