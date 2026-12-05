@@ -154,3 +154,7 @@ def test_manager_reads_controller_native_config_with_role_record(tmp_path):
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stdout == str(native)
+
+def test_manager_refresh_reuses_the_startup_prompt_writer():
+    refresh = source.split('# Remote → Local:', 1)[1].split('else', 1)[0]
+    assert 'write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"' in refresh
