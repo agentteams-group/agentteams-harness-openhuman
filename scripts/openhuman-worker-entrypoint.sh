@@ -133,12 +133,12 @@ log "Worker config pulled successfully"
 # ============================================================
 # Step 3: Generate config.toml from your standard Worker configuration
 # ============================================================
-# The standard runtime record takes precedence over compatibility/native data.
-# Older Controllers without this record retain the external compatibility path.
+# The Controller writes Manager Matrix transport and model settings to openclaw.json.
+# Workers and installations with only a runtime record project their native input from YAML.
 log "Generating OpenHuman config.toml..."
 
 OPENCLAW_JSON="${WORKSPACE}/openclaw.json"
-if [ -f "${WORKSPACE}/runtime/runtime.yaml" ]; then
+if [ -f "${WORKSPACE}/runtime/runtime.yaml" ] && { [ "${AGENTTEAMS_AGENT_ROLE:-}" != manager ] || [ ! -f "${OPENCLAW_JSON}" ]; }; then
     python3 "${AGENTTEAMS_LOG_LIB_DIR:-/opt/agentteams/scripts/lib}/worker_runtime_config.py" \
         --harness openhuman --worker-home "${WORKSPACE}"
     OPENCLAW_JSON="${WORKSPACE}/runtime/compat-config.json"
