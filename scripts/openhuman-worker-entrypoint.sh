@@ -408,7 +408,7 @@ log "Local->Remote sync started (PID: ${SYNC_LOCAL_PID})"
                 mv "${WORKSPACE}/openclaw.json.next" "${WORKSPACE}/openclaw.json"
             fi
             mc cp "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/AGENTS.md" "${WORKSPACE}/AGENTS.md" 2>/dev/null || true
-            write_manager_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
+            write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
             cp -a "${WORKSPACE}/skills/." "${NATIVE_WORKSPACE}/skills/"
         else
             sleep 300
