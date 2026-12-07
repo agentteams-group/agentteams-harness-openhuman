@@ -73,6 +73,11 @@ fn classify(
     }
     let control = raw["type"] == "org.agentteams.coordination"
         && raw["content"]["org.agentteams.coordination"].is_object();
+    if raw["type"] == "com.agentteams.group_control" {
+        return Ok(Some(json!({"event_id":raw["event_id"],"input":{
+            "sender":raw["sender"],"type":raw["type"],"origin_server_ts":raw["origin_server_ts"],
+            "content":raw["content"],"unsigned":raw["unsigned"]}})));
+    }
     if raw["type"] != "m.room.message" && !control {
         return Ok(None);
     }
