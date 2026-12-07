@@ -1,4 +1,7 @@
 #!/bin/bash
+if [ -r /etc/profile.d/agent-tools-path.sh ]; then
+    . /etc/profile.d/agent-tools-path.sh
+fi
 if [ "${AGENTTEAMS_LOG_CAPTURED:-}" != "1" ]; then
     exec python3 "${AGENTTEAMS_LOG_LIB_DIR:-/opt/agentteams/scripts/lib}/runtime_supervisor.py" --runtime openhuman -- bash "$0" "$@"
 fi
