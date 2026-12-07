@@ -187,6 +187,7 @@ RUN cp /opt/agentteams/scripts/lib/mc-wrapper.sh /usr/local/bin/mc \
 
 # Copy OpenHuman worker entrypoint
 COPY scripts/openhuman-worker-entrypoint.sh /usr/local/bin/
+COPY scripts/agent-tools-path.sh /etc/profile.d/agent-tools-path.sh
 COPY scripts/configure-teamharness.py /opt/agentteams/scripts/configure-teamharness.py
 COPY --from=agentteams plugins/teamharness/ /opt/agentteams/plugins/teamharness/
 RUN chmod +x /usr/local/bin/openhuman-worker-entrypoint.sh
