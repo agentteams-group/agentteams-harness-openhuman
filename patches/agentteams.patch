@@ -1251,7 +1251,7 @@ index 0000000..bd28722
 +        }
 +        self.queue
 +            .push(QueuedMessage {
-+                text: super::matrix_group_controls::supplement_text(event, text),
++                text: group_controls::supplement_text(event, text),
 +                mode: QueueMode::Steer,
 +                client_id: event.to_owned(),
 +                thread_id: self.room.room_id().to_string(),
@@ -1447,7 +1447,7 @@ index 0000000..cbe3ce1
 +            .iter()
 +            .map(|message| message.text.as_str())
 +            .collect::<Vec<_>>(),
-+        [super::super::matrix_group_controls::supplement_text("$one", "first supplement").as_str(), super::super::matrix_group_controls::supplement_text("$two", "second supplement").as_str()]
++        [super::group_controls::supplement_text("$one", "first supplement").as_str(), super::group_controls::supplement_text("$two", "second supplement").as_str()]
 +    );
 +    original.cancel.cancel();
 +    assert!(
