@@ -68,11 +68,8 @@ fn classify(
     }
     let control = raw["type"] == "org.agentteams.coordination"
         && raw["content"]["org.agentteams.coordination"].is_object();
-    if raw["type"] == "com.agentteams.group_control" {
-        return Ok(Some(json!({"event_id":raw["event_id"],"input":{
-            "sender":raw["sender"],"type":raw["type"],"origin_server_ts":raw["origin_server_ts"],
-            "content":raw["content"],"unsigned":raw["unsigned"]}})));
-    }
+    // GroupRun retains group controls through its own Matrix cursor. The SDK
+    // timeline may attach different unsigned fields to the same event.
     if raw["type"] != "m.room.message" && !control {
         return Ok(None);
     }
@@ -171,6 +168,17 @@ async fn advance_gap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_controls_stay_out_of_the_native_sync_batch() {
+        let channel = MatrixChannel::new("http://localhost".into(), "test-token".into(),
+            "!team:test".into(), vec!["@human:test".into()]);
+        let room: OwnedRoomId = "!team:test".try_into().unwrap();
+        let account: OwnedUserId = "@worker:test".try_into().unwrap();
+        let raw = json!({"type":"com.agentteams.group_control","event_id":"$supplement",
+            "sender":"@human:test","content":{"action":"steer"},"unsigned":{"age":5}});
+        assert!(classify(&channel, &room, &account, &room, &raw).unwrap().is_none());
+    }
 
     #[test]
     fn scoped_native_approval_does_not_need_a_mention_or_complete_history() {
