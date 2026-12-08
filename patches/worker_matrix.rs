@@ -36,7 +36,9 @@ pub(super) async fn admit(
     if record["input"]["sender"] != sender || record["room_id"] != room.room_id().as_str() {
         return Err("source changed");
     }
-    if crate::openhuman::channels::task_recovery::route_task_message(&record).await? {
+    if record["promoted_for"].is_null()
+        && crate::openhuman::channels::task_recovery::route_task_message(&record).await?
+    {
         return Ok(());
     }
     let group = !direct && rpc(json!({"action":"matrix.group.room","room_id":room.room_id().as_str()}))
@@ -234,7 +236,7 @@ where
         .as_array()
         .ok_or("missing pending inputs")?
     {
-        records.push(rpc(json!({"action":"matrix.input","event_key":key})).await?);
+        records.push(rpc(json!({"action":"matrix.input","event_key":key,"dispatch":true})).await?);
     }
     for intent in ["task_notification", "message"] {
         for record in records.iter().filter(|r| r["intent"] == intent) {
