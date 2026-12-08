@@ -375,6 +375,7 @@ fn supplement_task<'a>(snapshot: &'a Value, room: &str) -> Option<&'a str> {
 fn business_history_input(input: &Value) -> bool {
     let content = &input["input"]["content"];
     matches!(input["intent"].as_str(), Some("context" | "message"))
+        && input.get("retired_content_sha256").is_none()
         && content["org.agentteams.progress_only"] != true
         && ["org.agentteams.coordination", "com.agentteams.control", "com.agentteams.answer"]
             .iter().all(|key| content.get(*key).is_none())
@@ -761,7 +762,19 @@ fn same_input(event: &Value, record: &Value) -> bool {
             .is_none_or(|id| id == &record["room_id"])
 }
 
-async fn room_context(client: &Client, record: &Value) -> Result<Vec<Value>, &'static str> {
+pub(crate) fn gap_incomplete(gap: &Value) -> bool {
+    !gap["from_token"].as_str().is_some_and(|token| !token.is_empty())
+        || gap["boundary"] == true
+        || gap["degraded"].as_str().is_some_and(|value| !value.is_empty())
+}
+
+fn history_incomplete(room: &Value) -> bool {
+    room["gaps"].as_array().is_some_and(|gaps| {
+        gaps.iter().filter_map(Value::as_str).any(|key| gap_incomplete(&room["backfill"][key]))
+    })
+}
+
+async fn room_context(client: &Client, record: &Value, history: bool) -> Result<Vec<Value>, &'static str> {
     let room_id = record["room_id"]
         .as_str()
         .ok_or("missing source room")?
@@ -773,6 +786,17 @@ async fn room_context(client: &Client, record: &Value) -> Result<Vec<Value>, &'s
         .parse::<matrix_sdk::ruma::OwnedEventId>()
         .map_err(|_| "invalid source event")?;
     let room = client.get_room(&room_id).ok_or("missing SDK room")?;
+    if !history {
+        // When earlier history is incomplete, verify the current source
+        // independently; do not request or treat missing context as trusted.
+        let event = room.event(&id, None).await.map_err(|_| "Matrix source unavailable")?;
+        let original: Value =
+            serde_json::from_str(event.raw().json().get()).map_err(|_| "invalid source event")?;
+        if !same_input(&original, record) {
+            return Err("Matrix source differs from the shared input");
+        }
+        return Ok(Vec::new());
+    }
     let page = room
         .event_with_context(&id, false, 24u32.into(), None)
         .await
@@ -867,7 +891,9 @@ pub(crate) async fn admit_message(
         .ok_or("missing recovery context")?
         .to_owned();
     if run.restored.is_empty() {
-        let previous = room_context(client, record).await?;
+        let snapshot = rpc(json!({"action":"matrix.load"})).await?;
+        let previous = room_context(client, record,
+            !history_incomplete(&snapshot["state"]["rooms"][room])).await?;
         if !previous.is_empty() {
             prompt.push_str("\nEarlier accepted room messages for context:\n");
             prompt.push_str(&json!(previous).to_string());
@@ -1223,6 +1249,15 @@ mod tests {
             assert!(!business_history_input(&input), "{key}");
             input["input"]["content"].as_object_mut().unwrap().remove(key);
         }
+    }
+
+    #[test]
+    fn compacted_inputs_are_not_used_as_optional_history() {
+        let mut input = json!({"intent":"message","input":{"content":{"body":"previous reply"}}});
+        assert!(business_history_input(&input));
+        input["retired_content_sha256"] = json!("a".repeat(64));
+        input["input"]["content"] = Value::Null;
+        assert!(!business_history_input(&input));
     }
 
     #[test]

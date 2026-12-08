@@ -1778,29 +1778,34 @@ index 1e343d5..d126994 100644
  
          let target_room: OwnedRoomId = target_room_id.parse()?;
          let my_user_id: OwnedUserId = match self.get_my_user_id().await {
-@@ -525,9 +716,49 @@ impl Channel for MatrixChannel {
+@@ -525,9 +716,55 @@ impl Channel for MatrixChannel {
          };
          let client = self.matrix_client().await?;
  
-+        if Self::agentteams_manager() {
++        let managed = crate::openhuman::channels::task_recovery::enabled();
++        if Self::agentteams_manager() || managed {
 +            let own_user_id = my_user_id.clone();
++            let allowed_users = self.allowed_users.clone();
 +            client.add_event_handler(move |event: StrippedRoomMemberEvent, room: Room| {
 +                let own_user_id = own_user_id.clone();
++                let allowed_users = allowed_users.clone();
 +                async move {
 +                    if event.state_key == own_user_id
 +                        && event.content.membership == MembershipState::Invite
 +                        && MatrixChannel::agentteams_sender_allowed(
-+                            &[],
++                            &allowed_users,
 +                            event.sender.as_str(),
 +                            false,
 +                        )
 +                    {
 +                        if let Err(error) = room.join().await {
-+                            tracing::warn!("Manager Matrix room join failed: {error}");
++                            tracing::warn!("AgentTeams Matrix room join failed: {error}");
 +                        }
 +                    }
 +                }
 +            });
++        }
++        if Self::agentteams_manager() {
 +            client.join_room_by_id(&target_room).await?;
 +        }
 +        self.ensure_room_supported(&target_room_id).await?;
@@ -1808,9 +1813,8 @@ index 1e343d5..d126994 100644
          self.log_e2ee_diagnostics(&client).await;
  
 -        let _ = client.sync_once(SyncSettings::new()).await;
-+        let first_sync = client.sync_once(SyncSettings::new()).await;
 +        if Self::agentteams_manager() {
-+            first_sync?;
++            client.sync_once(SyncSettings::new()).await?;
 +            if std::env::var_os("AGENTTEAMS_CONTROLLER_URL").is_some() {
 +                if let Ok(name) = std::env::var("AGENTTEAMS_WORKER_CR_NAME") {
 +                    match tokio::process::Command::new("agt")
@@ -1825,11 +1829,13 @@ index 1e343d5..d126994 100644
 +                    }
 +                }
 +            }
++        } else if !managed {
++            let _ = client.sync_once(SyncSettings::new()).await;
 +        }
  
          tracing::info!(
              "Matrix channel listening on room {} (configured as {})...",
-@@ -540,39 +771,140 @@ impl Channel for MatrixChannel {
+@@ -540,39 +777,139 @@ impl Channel for MatrixChannel {
              std::collections::HashSet::new(),
          )));
  
@@ -1848,7 +1854,6 @@ index 1e343d5..d126994 100644
 -        client.add_event_handler(move |event: OriginalSyncRoomMessageEvent, room: Room| {
 +        let channel_for_handler = self.clone();
 +
-+        let managed = crate::openhuman::channels::task_recovery::enabled();
 +        let worker_client = client.clone();
 +        let handle = move |event: OriginalSyncRoomMessageEvent,
 +                           room: Room,
