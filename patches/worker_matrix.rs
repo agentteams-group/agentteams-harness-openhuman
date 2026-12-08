@@ -3,6 +3,7 @@ use super::*;
 use crate::openhuman::channels::task_recovery::{admit_message, gap_incomplete, rpc, wait_ready};
 use matrix_sdk::config::SyncToken;
 use matrix_sdk::room::MessagesOptions;
+use matrix_sdk::sync::SyncResponse;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::future::Future;
@@ -220,6 +221,56 @@ mod tests {
         assert!(classify(&channel, &room, &account, &room, &raw).unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn sdk_replay_with_the_same_token_preserves_the_uncommitted_payload() {
+        use matrix_sdk::{authentication::matrix::MatrixSession, SessionMeta, SessionTokens};
+        use wiremock::{matchers::{method, path}, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"versions":["v1.13"]})))
+            .mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "next_batch":"next","rooms":{"join":{
+                    "!blocked:test":{"timeline":{"events":[{
+                        "type":"m.room.encrypted","event_id":"$unresolved","sender":"@human:test",
+                        "origin_server_ts":1,"content":{"algorithm":"test"}
+                    }]}},
+                    "!healthy:test":{"timeline":{"events":[{
+                        "type":"m.room.message","event_id":"$fresh","sender":"@human:test",
+                        "origin_server_ts":2,"content":{"msgtype":"m.text","body":"fresh"}
+                    }]}}
+                }}
+            })))
+            .mount(&server).await;
+        let client = MatrixSdkClient::builder().homeserver_url(server.uri()).build().await.unwrap();
+        client.restore_session(MatrixSession {
+            meta: SessionMeta {
+                user_id: "@worker:test".try_into().unwrap(),
+                device_id: "TEST".into(),
+            },
+            tokens: SessionTokens {
+                access_token: "local-test-only".into(),
+                refresh_token: None,
+            },
+        }).await.unwrap();
+
+        let settings = || SyncSettings::new().token(SyncToken::Specific("committed".into()));
+        let mut retained = None;
+        let first = client.sync_once(settings()).await.unwrap();
+        assert_eq!(retain_sync(&mut retained, first).rooms.joined.len(), 2);
+        let replay = client.sync_once(settings()).await.unwrap();
+        assert_eq!(replay.next_batch, "next");
+        assert!(replay.rooms.joined.is_empty());
+        let response = retain_sync(&mut retained, replay);
+        let healthy: OwnedRoomId = "!healthy:test".try_into().unwrap();
+        let event = &response.rooms.joined[&healthy].timeline.events[0];
+        assert_eq!(event.raw().get_field::<String>("event_id").unwrap().as_deref(), Some("$fresh"));
+    }
+
     #[test]
     fn scoped_native_approval_does_not_need_a_mention_or_complete_history() {
         let channel = MatrixChannel::new("http://localhost".into(), "test-token".into(),
@@ -325,6 +376,15 @@ where
     Ok(())
 }
 
+fn retain_sync(retained: &mut Option<SyncResponse>, update: SyncResponse) -> &SyncResponse {
+    // The SDK returns empty room updates for a token it has already processed.
+    // Controller durability, rather than SDK observation, ends the retry.
+    if retained.as_ref().is_none_or(|previous| previous.next_batch != update.next_batch) {
+        *retained = Some(update);
+    }
+    retained.as_ref().expect("retained sync response")
+}
+
 pub(super) async fn listen<F, Fut>(
     channel: &MatrixChannel,
     client: &MatrixSdkClient,
@@ -343,6 +403,8 @@ where
         .device_id
         .ok_or_else(|| anyhow::anyhow!("Worker Matrix device unavailable"))?;
     let mut previous_cursor = None;
+    let mut uncommitted = None;
+    let mut requested_from = String::new();
     'polls: while !tx.is_closed() {
         let snapshot = match rpc(json!({"action":"matrix.start"})).await {
             Ok(v) => v,
@@ -356,6 +418,10 @@ where
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing Matrix cursor"))?;
         let contiguous = !from.is_empty() && previous_cursor.as_deref() == Some(from);
+        if requested_from != from {
+            uncommitted = None;
+            from.clone_into(&mut requested_from);
+        }
         let token = if from.is_empty() {
             SyncToken::NoToken
         } else {
@@ -364,7 +430,7 @@ where
         let settings = SyncSettings::new()
             .timeout(Duration::from_secs(3))
             .token(token);
-        let response = match client.sync_once(settings).await {
+        let update = match client.sync_once(settings).await {
             Ok(v) => v,
             Err(error) => {
                 tracing::warn!("Matrix sync deferred: {error}");
@@ -372,11 +438,9 @@ where
                 continue;
             }
         };
-        // The SDK may already have consumed this response in its local store.
-        // Keep the decoded batch for transient Controller CAS failures. If
-        // decoding still cannot proceed, request a fresh SDK response from
-        // the same durable cursor (e.g. to process newly arrived E2EE keys).
-        // Never advance the cursor past an input we could not verify.
+        let response = retain_sync(&mut uncommitted, update);
+        // After transient failures, poll again from the durable cursor. A
+        // duplicate SDK response must still use the original room timelines.
         let mut commit_attempts = 0;
         loop {
             commit_attempts += 1;
@@ -397,7 +461,7 @@ where
                         .await
                         .map_err(anyhow::Error::msg)?;
                     let current=rpc(json!({"action":"matrix.consumer","snapshot":fresh,"account":account.as_str(),"device":device.as_str(),"format":"matrix-rust-sdk-sync-v3"})).await.map_err(anyhow::Error::msg)?;
-                    if current["token"] == response.next_batch {
+                    if from != response.next_batch && current["token"] == response.next_batch {
                         break;
                     }
                     anyhow::ensure!(
@@ -439,6 +503,7 @@ where
         if let Err(error) = recover(channel, client, target, account, &handle).await {
             tracing::warn!("Worker Matrix recovery deferred: {error}");
         }
+        uncommitted = None;
     }
     Ok(())
 }
