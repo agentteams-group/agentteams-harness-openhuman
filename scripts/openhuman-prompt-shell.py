@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 
 sys.path.insert(0, "/opt/agentteams/scripts/lib")
 from agentteams_prompt_origin import prompt_origin_relay
@@ -29,7 +30,18 @@ def run(workspace, uid, source):
         for name in (*directories, *files):
             os.chown(name, uid, 1000, dir_fd=fd, follow_symlinks=False)
     agent = os.getenv("AGENTTEAMS_WORKER_CR_NAME") or os.environ["AGENTTEAMS_WORKER_NAME"]
-    relay = prompt_origin_relay(signer, agent, source, uid) if source else nullcontext()
+    revoked = Event()
+    closed = Event()
+
+    def watch_control():
+        if sys.stdin.buffer.read(1):
+            revoked.set()
+            sys.stdin.buffer.read(1)
+        revoked.set()
+        closed.set()
+
+    Thread(target=watch_control, daemon=True).start()
+    relay = prompt_origin_relay(signer, agent, source, uid, active=lambda: not revoked.is_set()) if source else nullcontext()
     with TemporaryDirectory(prefix="at-openhuman-shell-", dir="/tmp") as private, relay as socket:
         directory = Path(private)
         directory.chmod(0o711)
@@ -38,7 +50,7 @@ def run(workspace, uid, source):
         os.chown(token, uid, 1000)
         token.chmod(0o400)
         print(json.dumps([str(token), socket or ""]), flush=True)
-        sys.stdin.buffer.read(1)
+        closed.wait()
 
 
 if __name__ == "__main__":

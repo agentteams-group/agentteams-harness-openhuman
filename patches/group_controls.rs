@@ -103,6 +103,7 @@ impl GroupControls {
         }
         if control["action"] == "stop" {
             *self.stop.lock().unwrap() = Some(control.clone());
+            crate::openhuman::channels::prompt_origin::revoke(&run.id);
             run.cancel.cancel();
         } else {
             let id = control["event_id"]
