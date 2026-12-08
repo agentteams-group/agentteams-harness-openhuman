@@ -118,7 +118,7 @@ impl GroupControls {
                 .insert(id.to_owned(), control.clone());
             if !run.steer(id, body).await {
                 self.pending.lock().unwrap().remove(id);
-                self.settle(control, "rejected", "run_ended").await?;
+                self.settle(control, "rejected", "run_ending").await?;
             }
         }
         Ok(())
@@ -161,7 +161,7 @@ impl GroupControls {
         for event in undelivered {
             let control = self.pending.lock().unwrap().remove(event);
             if let Some(control) = control {
-                let _ = self.settle(&control, "rejected", "run_ended").await;
+                let _ = self.settle(&control, "rejected", "run_ending").await;
             }
         }
         let scope = self.scope.lock().unwrap().take();
