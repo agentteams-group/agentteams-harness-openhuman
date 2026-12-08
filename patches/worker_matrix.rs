@@ -41,23 +41,16 @@ pub(super) async fn admit(
     {
         return Ok(());
     }
-    let group = !direct && rpc(json!({"action":"matrix.group.room","room_id":room.room_id().as_str()}))
-        .await.is_ok_and(|result| result == true);
+    // The shared group transport checks the room and the authorized controllers.
+    let group = !direct;
     admit_message(client, &record, key, tx, body, || {
-        if direct || group {
-            crate::openhuman::channels::matrix_direct::register(
-                room.clone(),
-                record["event_id"].as_str().unwrap_or_default().to_owned(),
-                sender.to_owned(),
-                inputs,
-                source_events,
-            );
-            if let Some(run) = crate::openhuman::channels::matrix_direct::get(
-                record["event_id"].as_str().unwrap_or_default(),
-            ) {
-                run.set_transport(tx.clone());
-                run.group.enabled.store(group, std::sync::atomic::Ordering::Release);
-            }
+        let event_id = record["event_id"].as_str().unwrap_or_default();
+        crate::openhuman::channels::matrix_direct::register(
+            room.clone(), event_id.to_owned(), sender.to_owned(), inputs, source_events,
+        );
+        if let Some(run) = crate::openhuman::channels::matrix_direct::get(event_id) {
+            run.set_transport(tx.clone());
+            run.group.enabled.store(group, std::sync::atomic::Ordering::Release);
         }
     })
     .await
