@@ -1,6 +1,6 @@
 //! Commit the SDK-decrypted Worker batch and its same-device cursor before dispatch.
 use super::*;
-use crate::openhuman::channels::task_recovery::{admit_message, rpc, wait_ready};
+use crate::openhuman::channels::task_recovery::{admit_message, gap_incomplete, rpc, wait_ready};
 use matrix_sdk::config::SyncToken;
 use matrix_sdk::room::MessagesOptions;
 use serde_json::{json, Value};
@@ -132,42 +132,82 @@ async fn advance_gap(
 ) -> Result<(), &'static str> {
     let snapshot = rpc(json!({"action":"matrix.load"})).await?;
     let gap = &snapshot["state"]["rooms"][room.as_str()]["backfill"][gap_id];
-    if gap.is_null() || gap["boundary"].as_bool() == Some(true) {
+    if gap.is_null() || gap_incomplete(gap) {
         return Ok(());
     }
     let from = gap["from_token"].as_str().ok_or("missing history bound")?;
+    let remaining = 50u64.saturating_sub(gap["scanned"].as_u64().unwrap_or_default());
+    let expired = gap["deadline"].as_str()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .is_some_and(|value| value.timestamp_millis() <= chrono::Utc::now().timestamp_millis());
+    if expired {
+        rpc(json!({"action":"matrix.backfill","snapshot":snapshot,"page":{
+            "room_id":room.as_str(),"gap_id":gap_id,"from_token":from,"next_token":"",
+            "inputs":[],"scanned":0,"degraded":"timeout"
+        }})).await?;
+        return Ok(());
+    }
+    if remaining == 0 {
+        return Err("exhausted history gap was not marked incomplete");
+    }
     let mut options = MessagesOptions::backward();
     options.from = Some(from.to_owned());
-    let native = client.get_room(room).ok_or("joined room unavailable")?;
-    let page = native
-        .messages(options)
+    options.limit = (remaining as u32).into();
+    let native = client.get_room(room).filter(|r| r.state() == RoomState::Joined)
+        .ok_or("joined room unavailable")?;
+    let page = tokio::time::timeout(Duration::from_secs(8), native.messages(options))
         .await
+        .map_err(|_| "native Matrix history request timed out")?
         .map_err(|_| "native Matrix history unavailable")?;
-    if page.start != from
-        || page
-            .end
-            .as_deref()
-            .is_some_and(|end| end == from || end == gap_id)
+    let scanned = page.chunk.len();
+    if scanned as u64 > remaining || page.start != from
+        || page.end.as_deref().is_some_and(|end| end == from || end == gap_id)
     {
         return Err("invalid history pagination");
     }
     let batch = inputs(
-        channel,
-        target,
-        account,
-        room,
+        channel, target, account, room,
         page.chunk.iter().map(|e| e.raw().json().get()),
         gap["until"].as_str(),
-    )
-    .await?;
+    ).await?;
     rpc(json!({"action":"matrix.backfill","snapshot":snapshot,"page":{"room_id":room.as_str(),"gap_id":gap_id,"from_token":from,
-             "next_token":page.end.unwrap_or_default(),"inputs":batch}})).await?;
+             "next_token":page.end.unwrap_or_default(),"inputs":batch,"scanned":scanned}})).await?;
     Ok(())
+}
+
+fn history_blocking(room: &Value, record: &Value) -> bool {
+    let checkpoint = &record["execution"]["checkpoint"];
+    let operation = &checkpoint["operation"];
+    let saved_delivery = record["intent"] == "message"
+        && checkpoint["delivery"] == "pending"
+        && checkpoint["result"].is_object()
+        && !checkpoint["remaining_steps"].as_array().is_some_and(|steps| !steps.is_empty())
+        && (operation.is_null() || operation["state"] == "verified");
+    !saved_delivery && room["gaps"].as_array().is_some_and(|gaps| {
+        gaps.iter().any(|id| id.as_str().is_none_or(|key| !gap_incomplete(&room["backfill"][key])))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_active_history_gaps_hold_new_inference_or_blocked_delivery() {
+        let gap = |backfill: Value| json!({"gaps":["g"],"backfill":{"g":backfill}});
+        let ordinary = json!({"intent":"message"});
+        let mut saved = json!({"intent":"message","execution":{"checkpoint":{
+            "delivery":"pending","result":{"sha256":"known"}
+        }}});
+        let active = gap(json!({"from_token":"t"}));
+        assert!(history_blocking(&active, &ordinary));
+        assert!(!history_blocking(&gap(json!({"from_token":"t","boundary":true})), &ordinary));
+        assert!(!history_blocking(&gap(json!({"from_token":"t","degraded":"budget"})), &ordinary));
+        assert!(!history_blocking(&gap(json!({})), &ordinary));
+        assert!(!history_blocking(&active, &saved));
+        saved["execution"]["checkpoint"]["operation"] = json!({"state":"unknown"});
+        assert!(history_blocking(&active, &saved));
+    }
 
     #[test]
     fn group_controls_stay_out_of_the_native_sync_batch() {
@@ -237,14 +277,15 @@ where
         .as_array()
         .ok_or("missing pending inputs")?
     {
-        records.push(rpc(json!({"action":"matrix.input","event_key":key,"dispatch":true})).await?);
+        match rpc(json!({"action":"matrix.input","event_key":key,"dispatch":true})).await {
+            Ok(record) => records.push(record),
+            Err(error) => tracing::warn!("Retained Matrix input remains pending: {error}"),
+        }
     }
     for intent in ["task_notification", "message"] {
         for record in records.iter().filter(|r| r["intent"] == intent) {
             let room = record["room_id"].as_str().ok_or("missing room ID")?;
-            if snapshot["state"]["rooms"][room]["gaps"]
-                .as_array()
-                .is_some_and(|g| !g.is_empty())
+            if history_blocking(&snapshot["state"]["rooms"][room], record)
                 && crate::openhuman::approval::hitl::requires_history(
                     &record["input"]["content"], account.as_str())
             {
