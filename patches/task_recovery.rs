@@ -609,7 +609,12 @@ impl Run {
             Some("send") => room
                 .send_raw(
                     "m.room.message",
-                    super::task_progress::reply_content(text, transaction, &self.progress_run_id()),
+                    super::task_progress::reply_content(
+                        text,
+                        transaction,
+                        &self.progress_run_id(),
+                        self.scope[1].as_str().filter(|_| self.message()),
+                    ),
                 )
                 .with_transaction_id(transaction.into())
                 .with_request_config(

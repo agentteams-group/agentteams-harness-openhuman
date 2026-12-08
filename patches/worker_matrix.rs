@@ -36,26 +36,21 @@ pub(super) async fn admit(
     if record["input"]["sender"] != sender || record["room_id"] != room.room_id().as_str() {
         return Err("source changed");
     }
-    if crate::openhuman::channels::task_recovery::route_task_message(&record).await? {
+    if record["promoted_for"].is_null()
+        && crate::openhuman::channels::task_recovery::route_task_message(&record).await?
+    {
         return Ok(());
     }
-    let group = !direct && rpc(json!({"action":"matrix.group.room","room_id":room.room_id().as_str()}))
-        .await.is_ok_and(|result| result == true);
+    // The shared group transport checks the room and the authorized controllers.
+    let group = !direct;
     admit_message(client, &record, key, tx, body, || {
-        if direct || group {
-            crate::openhuman::channels::matrix_direct::register(
-                room.clone(),
-                record["event_id"].as_str().unwrap_or_default().to_owned(),
-                sender.to_owned(),
-                inputs,
-                source_events,
-            );
-            if let Some(run) = crate::openhuman::channels::matrix_direct::get(
-                record["event_id"].as_str().unwrap_or_default(),
-            ) {
-                run.set_transport(tx.clone());
-                run.group.enabled.store(group, std::sync::atomic::Ordering::Release);
-            }
+        let event_id = record["event_id"].as_str().unwrap_or_default();
+        crate::openhuman::channels::matrix_direct::register(
+            room.clone(), event_id.to_owned(), sender.to_owned(), inputs, source_events,
+        );
+        if let Some(run) = crate::openhuman::channels::matrix_direct::get(event_id) {
+            run.set_transport(tx.clone());
+            run.group.enabled.store(group, std::sync::atomic::Ordering::Release);
         }
     })
     .await
@@ -73,6 +68,11 @@ fn classify(
     }
     let control = raw["type"] == "org.agentteams.coordination"
         && raw["content"]["org.agentteams.coordination"].is_object();
+    if raw["type"] == "com.agentteams.group_control" {
+        return Ok(Some(json!({"event_id":raw["event_id"],"input":{
+            "sender":raw["sender"],"type":raw["type"],"origin_server_ts":raw["origin_server_ts"],
+            "content":raw["content"],"unsigned":raw["unsigned"]}})));
+    }
     if raw["type"] != "m.room.message" && !control {
         return Ok(None);
     }
@@ -229,7 +229,7 @@ where
         .as_array()
         .ok_or("missing pending inputs")?
     {
-        records.push(rpc(json!({"action":"matrix.input","event_key":key})).await?);
+        records.push(rpc(json!({"action":"matrix.input","event_key":key,"dispatch":true})).await?);
     }
     for intent in ["task_notification", "message"] {
         for record in records.iter().filter(|r| r["intent"] == intent) {

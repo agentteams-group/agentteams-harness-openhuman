@@ -8,6 +8,12 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+pub(super) fn supplement_text(event: &str, body: &str) -> String {
+    format!("[Matrix {event}]\nThis is a supplement to the current request. \
+        Keep earlier requirements unless the user explicitly changes them and preserve completed work. \
+        Address the original request and all applicable supplements in one final response.\n\n{body}")
+}
+
 #[derive(Default)]
 pub(crate) struct GroupControls {
     pub enabled: AtomicBool,

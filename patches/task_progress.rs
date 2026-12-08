@@ -184,10 +184,14 @@ pub(crate) fn run_id() -> Option<String> {
 pub(crate) fn phase_completed() {
     let _ = DISPLAY.try_with(|display| display.phase_complete.store(true, Ordering::Release));
 }
-pub(crate) fn reply_content(text: &str, transaction: &str, run_id: &str) -> Value {
-    json!({"msgtype":"m.text", "body":text,
+pub(crate) fn reply_content(text: &str, transaction: &str, run_id: &str, source: Option<&str>) -> Value {
+    let mut content = json!({"msgtype":"m.text", "body":text,
         "org.agentteams.reply_txn":transaction, "org.agentteams.progress_only":true,
-        "org.agentteams.run_id":run_id, "m.mentions":{"user_ids":[]}})
+        "org.agentteams.run_id":run_id, "m.mentions":{"user_ids":[]}});
+    if let Some(event_id) = source {
+        content["m.relates_to"] = json!({"m.in_reply_to":{"event_id":event_id}});
+    }
+    content
 }
 pub(crate) async fn thinking(text: Option<&str>) {
     if super::task_protocol::suppress_progress() {
@@ -248,7 +252,8 @@ mod tests {
     use std::sync::Mutex;
     #[test]
     fn saved_business_reply_keeps_the_native_process_identity_without_another_receipt() {
-        let content = reply_content("独立验证通过，已交付 calc.py。", "own-transaction", "own-run");
+        let content = reply_content("独立验证通过，已交付 calc.py。", "own-transaction", "own-run", Some("$original"));
+        assert_eq!(content["m.relates_to"]["m.in_reply_to"]["event_id"], "$original");
         assert_eq!(content["org.agentteams.run_id"], "own-run");
         assert_eq!(content["body"], "独立验证通过，已交付 calc.py。");
         assert_eq!(content["msgtype"], "m.text");
