@@ -343,7 +343,7 @@ where
         .device_id
         .ok_or_else(|| anyhow::anyhow!("Worker Matrix device unavailable"))?;
     let mut previous_cursor = None;
-    while !tx.is_closed() {
+    'polls: while !tx.is_closed() {
         let snapshot = match rpc(json!({"action":"matrix.start"})).await {
             Ok(v) => v,
             Err(_) => {
@@ -373,8 +373,13 @@ where
             }
         };
         // The SDK may already have consumed this response in its local store.
-        // Keep the decoded batch across failed Controller CAS attempts.
+        // Keep the decoded batch for transient Controller CAS failures. If
+        // decoding still cannot proceed, request a fresh SDK response from
+        // the same durable cursor (e.g. to process newly arrived E2EE keys).
+        // Never advance the cursor past an input we could not verify.
+        let mut commit_attempts = 0;
         loop {
+            commit_attempts += 1;
             let commit=async {
                 let fresh=rpc(json!({"action":"matrix.load"})).await?;
                 let mut timelines=Vec::new();
@@ -401,6 +406,9 @@ where
                     );
                     tracing::warn!("Matrix batch remains pending: {error}");
                     tokio::time::sleep(Duration::from_secs(2)).await;
+                    if commit_attempts >= 3 {
+                        continue 'polls;
+                    }
                 }
             }
         }
