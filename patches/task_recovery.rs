@@ -375,6 +375,7 @@ fn supplement_task<'a>(snapshot: &'a Value, room: &str) -> Option<&'a str> {
 fn business_history_input(input: &Value) -> bool {
     let content = &input["input"]["content"];
     matches!(input["intent"].as_str(), Some("context" | "message"))
+        && input.get("retired_content_sha256").is_none()
         && content["org.agentteams.progress_only"] != true
         && ["org.agentteams.coordination", "com.agentteams.control", "com.agentteams.answer"]
             .iter().all(|key| content.get(*key).is_none())
@@ -1248,6 +1249,15 @@ mod tests {
             assert!(!business_history_input(&input), "{key}");
             input["input"]["content"].as_object_mut().unwrap().remove(key);
         }
+    }
+
+    #[test]
+    fn compacted_inputs_are_not_used_as_optional_history() {
+        let mut input = json!({"intent":"message","input":{"content":{"body":"previous reply"}}});
+        assert!(business_history_input(&input));
+        input["retired_content_sha256"] = json!("a".repeat(64));
+        input["input"]["content"] = Value::Null;
+        assert!(!business_history_input(&input));
     }
 
     #[test]
