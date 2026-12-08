@@ -442,27 +442,47 @@ where
         // After transient failures, poll again from the durable cursor. A
         // duplicate SDK response must still use the original room timelines.
         let mut commit_attempts = 0;
-        loop {
+        let committed = loop {
             commit_attempts += 1;
-            let commit=async {
-                let fresh=rpc(json!({"action":"matrix.load"})).await?;
-                let mut timelines=Vec::new();
+            let commit = async {
+                let fresh = rpc(json!({"action":"matrix.load"})).await?;
+                let mut timelines = Vec::new();
+                let mut complete = true;
                 for (room,update) in &response.rooms.joined {
-                    let timeline=&update.timeline;
-                    let batch=inputs(channel,target,account,room,timeline.events.iter().map(|e|e.raw().json().get()),None).await?;
-                    timelines.push(json!({"room_id":room.as_str(),"inputs":batch,"limited":timeline.limited,"prev_batch":timeline.prev_batch}));
+                    let timeline = &update.timeline;
+                    let batch = inputs(
+                        channel, target, account, room,
+                        timeline.events.iter().map(|event| event.raw().json().get()), None,
+                    ).await;
+                    match batch {
+                        Ok(batch) => timelines.push(json!({
+                            "room_id":room.as_str(),"inputs":batch,
+                            "limited":timeline.limited,"prev_batch":timeline.prev_batch,
+                        })),
+                        Err(error) => {
+                            complete = false;
+                            tracing::warn!("Matrix timeline remains uncommitted in {room}: {error}");
+                        }
+                    }
                 }
-                rpc(json!({"action":"matrix.sync","snapshot":fresh,"consumer":consumer,"next_batch":response.next_batch,"timelines":timelines})).await
+                if complete {
+                    rpc(json!({"action":"matrix.sync","snapshot":fresh,"consumer":consumer,
+                        "next_batch":response.next_batch,"timelines":timelines})).await?;
+                } else if !timelines.is_empty() {
+                    rpc(json!({"action":"matrix.sync.partial","snapshot":fresh,
+                        "consumer":consumer,"timelines":timelines})).await?;
+                }
+                Ok::<_, &'static str>(complete)
             }.await;
             match commit {
-                Ok(_) => break,
+                Ok(complete) => break complete,
                 Err(error) => {
                     let fresh = rpc(json!({"action":"matrix.load"}))
                         .await
                         .map_err(anyhow::Error::msg)?;
                     let current=rpc(json!({"action":"matrix.consumer","snapshot":fresh,"account":account.as_str(),"device":device.as_str(),"format":"matrix-rust-sdk-sync-v3"})).await.map_err(anyhow::Error::msg)?;
                     if from != response.next_batch && current["token"] == response.next_batch {
-                        break;
+                        break true;
                     }
                     anyhow::ensure!(
                         current["token"] == consumer["token"],
@@ -475,9 +495,11 @@ where
                     }
                 }
             }
+        };
+        if committed {
+            previous_cursor = Some(response.next_batch.clone());
         }
-        previous_cursor = Some(response.next_batch.clone());
-        if contiguous && crate::openhuman::channels::prompt_origin::enabled() {
+        if committed && contiguous && crate::openhuman::channels::prompt_origin::enabled() {
             let team_room = std::env::var("AGENTTEAMS_OPENHUMAN_PROMPT_ROOM").unwrap_or_default();
             for (room, update) in &response.rooms.joined {
                 if room.as_str() != team_room || update.timeline.limited {
@@ -503,7 +525,11 @@ where
         if let Err(error) = recover(channel, client, target, account, &handle).await {
             tracing::warn!("Worker Matrix recovery deferred: {error}");
         }
-        uncommitted = None;
+        if committed {
+            uncommitted = None;
+        } else {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
     }
     Ok(())
 }
