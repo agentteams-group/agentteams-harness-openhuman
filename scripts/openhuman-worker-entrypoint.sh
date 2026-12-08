@@ -199,14 +199,14 @@ BRIDGE_ACCESS_TOKEN="${BRIDGE_ACCESS_TOKEN:-${AGENTTEAMS_WORKER_MATRIX_TOKEN:-${
 BRIDGE_ROOM_ID="${BRIDGE_ROOM_ID:-${AGENTTEAMS_WORKER_ROOM_ID:-${MATRIX_HOME_ROOM_ID:-}}}"
 BRIDGE_USER_ID="${BRIDGE_USER_ID:-${AGENTTEAMS_MATRIX_USER_ID:-${MATRIX_USER_ID:-}}}"
 if [ -n "${AGENTTEAMS_OPENHUMAN_PROMPT_ORIGIN_SIGNER:-}" ] && [ "${AGENTTEAMS_AGENT_ROLE:-}" = team_leader ]; then
-    BRIDGE_ROOM_ID=$(python3 - "${WORKSPACE}/runtime/runtime.yaml" <<'PY'
+    AGENTTEAMS_OPENHUMAN_PROMPT_ROOM=$(python3 - "${WORKSPACE}/runtime/runtime.yaml" <<'PY'
 import sys
 import yaml
 with open(sys.argv[1]) as stream:
     print(yaml.safe_load(stream)["team"]["teamRoomId"])
 PY
 )
-    export AGENTTEAMS_OPENHUMAN_PROMPT_ROOM="${BRIDGE_ROOM_ID}"
+    export AGENTTEAMS_OPENHUMAN_PROMPT_ROOM
 fi
 
 # LLM fallback: AGENTTEAMS_AI_GATEWAY_URL is the base host (no /v1 suffix);
