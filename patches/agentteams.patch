@@ -3023,7 +3023,7 @@ new file mode 100644
 index 0000000..6ebd727
 --- /dev/null
 +++ b/tests/agentteams_direct_control.rs
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,81 @@
 +#![cfg(unix)]
 +use openhuman_core::openhuman::{
 +    agent::host_runtime::NativeRuntime,
@@ -3095,16 +3095,13 @@ index 0000000..6ebd727
 +            }
 +            false
 +        };
-+        for _ in 0..100 {
-+            if stopped() {
-+                break;
++        tokio::time::timeout(Duration::from_secs(1), async {
++            while !stopped() {
++                tokio::time::sleep(Duration::from_millis(10)).await;
 +            }
-+            tokio::time::sleep(Duration::from_millis(10)).await;
-+        }
-+        assert!(
-+            stopped(),
-+            "tool process {pid} remained alive after cancellation"
-+        );
++        })
++        .await
++        .unwrap_or_else(|_| panic!("tool process {pid} remained alive after cancellation"));
 +    }
 +    assert!(!marker.exists());
 +}
