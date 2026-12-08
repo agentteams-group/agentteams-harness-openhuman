@@ -1,0 +1,45 @@
+diff --git a/src/openhuman/channels/mod.rs b/src/openhuman/channels/mod.rs
+index 3537f30..bc869e9 100644
+--- a/src/openhuman/channels/mod.rs
++++ b/src/openhuman/channels/mod.rs
+@@ -6,6 +6,7 @@ pub mod controllers;
+ #[cfg(feature = "channel-matrix")]
+ pub(crate) mod matrix_direct;
+ pub mod proactive;
++pub(crate) mod prompt_origin;
+ pub mod providers;
+ pub mod traits;
+ 
+diff --git a/src/openhuman/channels/runtime/dispatch.rs b/src/openhuman/channels/runtime/dispatch.rs
+index 30d001d..f5af3b8 100644
+--- a/src/openhuman/channels/runtime/dispatch.rs
++++ b/src/openhuman/channels/runtime/dispatch.rs
+@@ -1107,6 +1107,7 @@ pub(crate) async fn process_channel_message(
+         message_id: msg.id.clone(),
+     };
+ 
++    let _prompt_admission = crate::openhuman::channels::prompt_origin::admit(&msg);
+     let turn_request = AgentTurnRequest {
+         provider: Arc::clone(&active_provider),
+         history: std::mem::take(&mut history),
+diff --git a/src/openhuman/tools/impl/system/shell.rs b/src/openhuman/tools/impl/system/shell.rs
+index 4a8da28..11e9752 100644
+--- a/src/openhuman/tools/impl/system/shell.rs
++++ b/src/openhuman/tools/impl/system/shell.rs
+@@ -348,6 +348,16 @@ impl ShellTool {
+             }
+         }
+ 
++        let protected =
++            match crate::openhuman::channels::prompt_origin::Shell::start(&working_directory).await {
++                Ok(protected) => protected,
++                Err(error) => {
++                    return (true, ToolResult::error(format!("Protected shell unavailable: {error}")))
++                }
++            };
++        if let Some(relay) = &protected {
++            cmd = relay.command(cmd);
++        }
+         cmd.kill_on_drop(true);
+         #[cfg(unix)]
+         cmd.process_group(0);

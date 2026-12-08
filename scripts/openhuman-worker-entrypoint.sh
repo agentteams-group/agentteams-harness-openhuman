@@ -98,6 +98,16 @@ ensure_mc_credentials 2>/dev/null || true
 # The native workspace uses a link to the Worker shared directory.
 # Older Harnesses can leave separate cached Task records under this prefix.
 WORKER_PULL_EXCLUDES=(--exclude "credentials/**" --exclude "workspace/shared/**")
+mkdir -p "${WORKSPACE}/runtime"
+mc cp "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/runtime/runtime.yaml" \
+    "${TEAMHARNESS_RUNTIME_CONFIG}" 2>/dev/null || true
+AGENTTEAMS_WORKSPACE_PROMPT=$(python3 /opt/agentteams/scripts/lib/agentteams_workspace_prompt.py \
+    --enabled "${TEAMHARNESS_RUNTIME_CONFIG}")
+export AGENTTEAMS_WORKSPACE_PROMPT
+if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" = true ]; then
+    WORKER_PULL_EXCLUDES+=(--exclude "AGENTS.md" --exclude "SOUL.md" --exclude "IDENTITY.md")
+    unset OPENHUMAN_PROMPT_DUMP_DIR
+fi
 mc mirror "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/" "${WORKSPACE}/" \
     --overwrite "${WORKER_PULL_EXCLUDES[@]}" 2>/dev/null || true
 mc mirror "${AGENTTEAMS_STORAGE_PREFIX}/shared/" "${WORKSPACE}/shared/" \
@@ -114,7 +124,8 @@ touch "${PULL_MARKER}"
 
 # Verify essential files
 RETRY=0
-while [ ! -f "${WORKSPACE}/SOUL.md" ] || [ ! -f "${WORKSPACE}/AGENTS.md" ]; do
+while [ "${AGENTTEAMS_WORKSPACE_PROMPT}" != true ] && \
+      { [ ! -f "${WORKSPACE}/SOUL.md" ] || [ ! -f "${WORKSPACE}/AGENTS.md" ]; }; do
     RETRY=$((RETRY + 1))
     if [ "${RETRY}" -gt 6 ]; then
         log "WARNING: SOUL.md or AGENTS.md not found after retries. Continuing without them."
@@ -187,6 +198,16 @@ BRIDGE_HOMESERVER="${BRIDGE_HOMESERVER:-${AGENTTEAMS_MATRIX_URL:-${MATRIX_HOMESE
 BRIDGE_ACCESS_TOKEN="${BRIDGE_ACCESS_TOKEN:-${AGENTTEAMS_WORKER_MATRIX_TOKEN:-${MATRIX_ACCESS_TOKEN:-}}}"
 BRIDGE_ROOM_ID="${BRIDGE_ROOM_ID:-${AGENTTEAMS_WORKER_ROOM_ID:-${MATRIX_HOME_ROOM_ID:-}}}"
 BRIDGE_USER_ID="${BRIDGE_USER_ID:-${AGENTTEAMS_MATRIX_USER_ID:-${MATRIX_USER_ID:-}}}"
+if [ -n "${AGENTTEAMS_OPENHUMAN_PROMPT_ORIGIN_SIGNER:-}" ] && [ "${AGENTTEAMS_AGENT_ROLE:-}" = team_leader ]; then
+    BRIDGE_ROOM_ID=$(python3 - "${WORKSPACE}/runtime/runtime.yaml" <<'PY'
+import sys
+import yaml
+with open(sys.argv[1]) as stream:
+    print(yaml.safe_load(stream)["team"]["teamRoomId"])
+PY
+)
+    export AGENTTEAMS_OPENHUMAN_PROMPT_ROOM="${BRIDGE_ROOM_ID}"
+fi
 
 # LLM fallback: AGENTTEAMS_AI_GATEWAY_URL is the base host (no /v1 suffix);
 # AGENTTEAMS_WORKER_GATEWAY_KEY is the Higress consumer key for this worker.
@@ -238,11 +259,22 @@ if [ -n "${WORKER_NAME}" ]; then
     NATIVE_WORKSPACE="${WORKSPACE}/workspace"
     mkdir -p "${NATIVE_WORKSPACE}/agents" "${NATIVE_WORKSPACE}/skills"
     write_member_prompt() {
-        cat "${WORKSPACE}/AGENTS.md"
+        if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" = true ]; then
+            local bundle="${AGENTTEAMS_PLUGIN_DIR:-/opt/agentteams/plugins/teamharness}/prompts"
+            case "${NATIVE_ROLE}" in
+                manager) cat "${bundle}/manager/AGENTS.md" ;;
+                leader|team_leader) cat "${bundle}/team/TEAMS.md" "${bundle}/agent/leader.md" ;;
+                worker) cat "${bundle}/team/TEAMS.md" "${bundle}/agent/worker.md" ;;
+            esac
+        else
+            cat "${WORKSPACE}/AGENTS.md"
+        fi
         printf '\nController member context:\nmember.name: %s\nmember.role: %s\nmember.personalRoomId: %s\nmember.matrixUserId: %s\n' \
             "${WORKER_CR_NAME}" "${NATIVE_ROLE}" "${BRIDGE_ROOM_ID}" "${BRIDGE_USER_ID}"
-        printf '\nYour existing personality:\n'
-        cat "${WORKSPACE}/SOUL.md"
+        if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" != true ]; then
+            printf '\nYour existing personality:\n'
+            cat "${WORKSPACE}/SOUL.md"
+        fi
         if [ -n "${AGENTTEAMS_STORAGE_PREFIX:-}" ]; then
             printf '\nYour shared storage prefix: %s\n' "${AGENTTEAMS_STORAGE_PREFIX}"
         fi
@@ -391,6 +423,9 @@ HANDOFF_DIR=".agentteams/native-handoffs"
                 --overwrite --exclude "spec.md" --exclude "base/" "${TASK_SYNC_EXCLUDES[@]}" 2>/dev/null || true
             # Push SOUL.md/AGENTS.md only if agent modified them
             for _mf in SOUL.md AGENTS.md MEMORY.md; do
+                if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" = true ] && [ "${_mf}" != MEMORY.md ]; then
+                    continue
+                fi
                 if [ -f "${WORKSPACE}/${_mf}" ] && [ "${WORKSPACE}/${_mf}" -nt "${PULL_MARKER}" ]; then
                     mc cp "${WORKSPACE}/${_mf}" \
                         "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/${_mf}" 2>/dev/null || true
@@ -410,8 +445,12 @@ log "Local->Remote sync started (PID: ${SYNC_LOCAL_PID})"
             if mc cp "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/openclaw.json" "${WORKSPACE}/openclaw.json.next" 2>/dev/null; then
                 mv "${WORKSPACE}/openclaw.json.next" "${WORKSPACE}/openclaw.json"
             fi
-            mc cp "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/AGENTS.md" "${WORKSPACE}/AGENTS.md" 2>/dev/null || true
-            write_manager_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
+            if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" = true ]; then
+                write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
+            else
+                mc cp "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/AGENTS.md" "${WORKSPACE}/AGENTS.md" 2>/dev/null || true
+                write_manager_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
+            fi
             cp -a "${WORKSPACE}/skills/." "${NATIVE_WORKSPACE}/skills/"
         else
             sleep 300

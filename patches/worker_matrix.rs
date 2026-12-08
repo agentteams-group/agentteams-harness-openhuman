@@ -288,6 +288,7 @@ where
     let device = who
         .device_id
         .ok_or_else(|| anyhow::anyhow!("Worker Matrix device unavailable"))?;
+    let mut previous_cursor = None;
     while !tx.is_closed() {
         let snapshot = match rpc(json!({"action":"matrix.start"})).await {
             Ok(v) => v,
@@ -300,6 +301,7 @@ where
         let from = consumer["token"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("missing Matrix cursor"))?;
+        let contiguous = !from.is_empty() && previous_cursor.as_deref() == Some(from);
         let token = if from.is_empty() {
             SyncToken::NoToken
         } else {
@@ -345,6 +347,29 @@ where
                     );
                     tracing::warn!("Matrix batch remains pending: {error}");
                     tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+        previous_cursor = Some(response.next_batch.clone());
+        if contiguous && crate::openhuman::channels::prompt_origin::enabled() {
+            let team_room = std::env::var("AGENTTEAMS_OPENHUMAN_PROMPT_ROOM").unwrap_or_default();
+            for (room, update) in &response.rooms.joined {
+                if room.as_str() != team_room || update.timeline.limited {
+                    continue;
+                }
+                for event in &update.timeline.events {
+                    let Ok(raw) = serde_json::from_str::<Value>(event.raw().json().get()) else {
+                        continue;
+                    };
+                    if raw["type"] == "m.room.message"
+                        && raw["content"]["msgtype"] == "m.text"
+                        && raw["unsigned"]["redacted_because"].is_null()
+                        && raw["content"]["m.relates_to"]["rel_type"] != "m.replace"
+                    {
+                        if let (Some(id), Some(sender)) = (raw["event_id"].as_str(), raw["sender"].as_str()) {
+                            crate::openhuman::channels::prompt_origin::offer(id, sender);
+                        }
+                    }
                 }
             }
         }
