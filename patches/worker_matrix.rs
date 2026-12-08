@@ -222,6 +222,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_hydrates_a_quiet_room_at_the_durable_cursor() {
+        use matrix_sdk::{authentication::matrix::MatrixSession, SessionMeta, SessionTokens};
+        use wiremock::{matchers::{method, path, query_param}, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"versions":["v1.13"]})))
+            .mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/sync"))
+            .and(query_param("since", "committed"))
+            .and(query_param("full_state", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "next_batch":"next","rooms":{"join":{"!quiet:test":{
+                    "state":{"events":[{"type":"m.room.member","event_id":"$member",
+                        "state_key":"@worker:test","sender":"@worker:test","origin_server_ts":1,
+                        "content":{"membership":"join"}}]},
+                    "timeline":{"events":[]}
+                }}}
+            })))
+            .expect(1).mount(&server).await;
+        let client = MatrixSdkClient::builder().homeserver_url(server.uri()).build().await.unwrap();
+        client.restore_session(MatrixSession {
+            meta: SessionMeta {
+                user_id: "@worker:test".try_into().unwrap(),
+                device_id: "TEST".into(),
+            },
+            tokens: SessionTokens {
+                access_token: "local-test-only".into(),
+                refresh_token: None,
+            },
+        }).await.unwrap();
+        let room: OwnedRoomId = "!quiet:test".try_into().unwrap();
+        assert!(client.get_room(&room).is_none());
+        let batch = client.sync_once(sync_settings("committed", true)).await.unwrap();
+        assert!(batch.rooms.joined[&room].timeline.events.is_empty());
+        assert_eq!(client.get_room(&room).unwrap().state(), RoomState::Joined);
+    }
+
+    #[tokio::test]
     async fn sdk_replay_with_the_same_token_preserves_the_uncommitted_payload() {
         use matrix_sdk::{authentication::matrix::MatrixSession, SessionMeta, SessionTokens};
         use wiremock::{matchers::{method, path}, Mock, MockServer, ResponseTemplate};
@@ -385,6 +426,18 @@ fn retain_sync(retained: &mut Option<SyncResponse>, update: SyncResponse) -> &Sy
     retained.as_ref().expect("retained sync response")
 }
 
+fn sync_settings(from: &str, restore_room_state: bool) -> SyncSettings {
+    let token = if from.is_empty() {
+        SyncToken::NoToken
+    } else {
+        SyncToken::Specific(from.to_owned())
+    };
+    SyncSettings::new()
+        .timeout(Duration::from_secs(3))
+        .token(token)
+        .full_state(restore_room_state && !from.is_empty())
+}
+
 pub(super) async fn listen<F, Fut>(
     channel: &MatrixChannel,
     client: &MatrixSdkClient,
@@ -405,6 +458,7 @@ where
     let mut previous_cursor = None;
     let mut uncommitted = None;
     let mut requested_from = String::new();
+    let mut restore_room_state = true;
     'polls: while !tx.is_closed() {
         let snapshot = match rpc(json!({"action":"matrix.start"})).await {
             Ok(v) => v,
@@ -422,15 +476,9 @@ where
             uncommitted = None;
             from.clone_into(&mut requested_from);
         }
-        let token = if from.is_empty() {
-            SyncToken::NoToken
-        } else {
-            SyncToken::Specific(from.to_owned())
-        };
-        let settings = SyncSettings::new()
-            .timeout(Duration::from_secs(3))
-            .token(token);
-        let update = match client.sync_once(settings).await {
+        // A restarted SDK has no cached room objects. Load room state in the
+        // first durable poll while keeping its timeline bounded by the cursor.
+        let update = match client.sync_once(sync_settings(from, restore_room_state)).await {
             Ok(v) => v,
             Err(error) => {
                 tracing::warn!("Matrix sync deferred: {error}");
@@ -438,6 +486,7 @@ where
                 continue;
             }
         };
+        restore_room_state = false;
         let response = retain_sync(&mut uncommitted, update);
         // After transient failures, poll again from the durable cursor. A
         // duplicate SDK response must still use the original room timelines.
