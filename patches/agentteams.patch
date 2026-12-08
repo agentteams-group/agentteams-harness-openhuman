@@ -1139,7 +1139,7 @@ new file mode 100644
 index 0000000..bd28722
 --- /dev/null
 +++ b/src/openhuman/channels/matrix_direct.rs
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,216 @@
 +//! Run-scoped controls for verified human/agent Matrix direct conversations.
 +#[cfg(test)]
 +#[path = "matrix_direct_tests.rs"]
@@ -1249,6 +1249,7 @@ index 0000000..bd28722
 +        if !self.seen.lock().unwrap().insert(event.to_owned()) {
 +            return true;
 +        }
++        crate::openhuman::channels::prompt_origin::revoke(&self.id);
 +        self.queue
 +            .push(QueuedMessage {
 +                text: group_controls::supplement_text(event, text),
@@ -3022,7 +3023,7 @@ new file mode 100644
 index 0000000..6ebd727
 --- /dev/null
 +++ b/tests/agentteams_direct_control.rs
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,81 @@
 +#![cfg(unix)]
 +use openhuman_core::openhuman::{
 +    agent::host_runtime::NativeRuntime,
@@ -3094,16 +3095,13 @@ index 0000000..6ebd727
 +            }
 +            false
 +        };
-+        for _ in 0..100 {
-+            if stopped() {
-+                break;
++        tokio::time::timeout(Duration::from_secs(1), async {
++            while !stopped() {
++                tokio::time::sleep(Duration::from_millis(10)).await;
 +            }
-+            tokio::time::sleep(Duration::from_millis(10)).await;
-+        }
-+        assert!(
-+            stopped(),
-+            "tool process {pid} remained alive after cancellation"
-+        );
++        })
++        .await
++        .unwrap_or_else(|_| panic!("tool process {pid} remained alive after cancellation"));
 +    }
 +    assert!(!marker.exists());
 +}
