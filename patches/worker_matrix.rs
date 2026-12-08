@@ -251,6 +251,11 @@ where
             };
             let mut raw = record["input"].clone();
             raw["event_id"] = record["event_id"].clone();
+            crate::openhuman::channels::prompt_origin::reject_changed_input(
+                raw["event_id"].as_str().unwrap_or_default(), room,
+                raw["sender"].as_str().unwrap_or_default(),
+                raw["content"]["body"].as_str().unwrap_or_default(),
+            );
             // The shared inbox verified the original control. Adapt only the SDK view.
             let mut sdk_event = raw.clone();
             if sdk_event["type"] == "org.agentteams.coordination" {
@@ -366,8 +371,9 @@ where
                         && raw["unsigned"]["redacted_because"].is_null()
                         && raw["content"]["m.relates_to"]["rel_type"] != "m.replace"
                     {
-                        if let (Some(id), Some(sender)) = (raw["event_id"].as_str(), raw["sender"].as_str()) {
-                            crate::openhuman::channels::prompt_origin::offer(id, sender);
+                        if let (Some(id), Some(sender), Some(body)) = (raw["event_id"].as_str(),
+                            raw["sender"].as_str(), raw["content"]["body"].as_str()) {
+                            crate::openhuman::channels::prompt_origin::offer(id, room.as_str(), sender, body);
                         }
                     }
                 }

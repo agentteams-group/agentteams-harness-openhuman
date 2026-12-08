@@ -1,5 +1,6 @@
 //! Provenance for the AgentTeams Matrix shell. Other channel inputs cannot offer it.
 
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,7 +21,9 @@ static INPUTS: LazyLock<Mutex<HashMap<String, Input>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct Input {
+    room: String,
     sender: String,
+    body_hash: [u8; 32],
     received: Instant,
     admitted: bool,
     revoked: CancellationToken,
@@ -30,7 +33,7 @@ pub(crate) fn enabled() -> bool {
     std::env::var_os(SIGNER).is_some_and(|path| !path.is_empty())
 }
 
-pub(crate) fn offer(event: &str, sender: &str) {
+pub(crate) fn offer(event: &str, room: &str, sender: &str, body: &str) {
     if !enabled() {
         return;
     }
@@ -40,11 +43,24 @@ pub(crate) fn offer(event: &str, sender: &str) {
     inputs.retain(|_, input| input.admitted || input.received.elapsed() < Duration::from_secs(120));
     if inputs.len() < 512 {
         inputs.entry(event.to_owned()).or_insert_with(|| Input {
+            room: room.to_owned(),
             sender: sender.to_owned(),
+            body_hash: Sha256::digest(body).into(),
             received: Instant::now(),
             admitted: false,
             revoked: CancellationToken::new(),
         });
+    }
+}
+
+pub(crate) fn reject_changed_input(event: &str, room: &str, sender: &str, body: &str) {
+    if let Ok(inputs) = INPUTS.lock() {
+        if let Some(input) = inputs.get(event) {
+            let body_hash: [u8; 32] = Sha256::digest(body).into();
+            if input.room != room || input.sender != sender || input.body_hash != body_hash {
+                input.revoked.cancel();
+            }
+        }
     }
 }
 
@@ -77,6 +93,7 @@ pub(crate) fn admit(message: &ChannelMessage) -> Option<Admission> {
     if input.admitted
         || input.sender != message.sender
         || input.received.elapsed() >= Duration::from_secs(120)
+        || input.revoked.is_cancelled()
     {
         return None;
     }
