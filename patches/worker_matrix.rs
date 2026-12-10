@@ -45,15 +45,17 @@ pub(super) async fn admit(
         return Ok(());
     }
     // The shared group transport checks the room and the authorized controllers.
-    let group = !direct && !leader_intake;
     admit_message(client, &record, key, tx, body, || {
+        if leader_intake {
+            return;
+        }
         let event_id = record["event_id"].as_str().unwrap_or_default();
         crate::openhuman::channels::matrix_direct::register(
             room.clone(), event_id.to_owned(), sender.to_owned(), inputs, source_events,
         );
         if let Some(run) = crate::openhuman::channels::matrix_direct::get(event_id) {
             run.set_transport(tx.clone());
-            run.group.enabled.store(group, std::sync::atomic::Ordering::Release);
+            run.group.enabled.store(!direct, std::sync::atomic::Ordering::Release);
         }
     })
     .await

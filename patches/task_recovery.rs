@@ -611,17 +611,18 @@ impl Run {
         if checkpoint["reply_txn"] != transaction {
             return Err("saved reply changed before native delivery");
         }
+        let mut content = super::task_progress::reply_content(
+            text,
+            transaction,
+            &self.progress_run_id(),
+            self.scope[1].as_str().filter(|_| self.message()),
+        );
+        if self.leader_intake.load(Ordering::Acquire) {
+            content.as_object_mut().unwrap().remove("org.agentteams.progress_only");
+        }
         let event_id = match plan["mode"].as_str() {
             Some("send") => room
-                .send_raw(
-                    "m.room.message",
-                    super::task_progress::reply_content(
-                        text,
-                        transaction,
-                        &self.progress_run_id(),
-                        self.scope[1].as_str().filter(|_| self.message()),
-                    ),
-                )
+                .send_raw("m.room.message", content)
                 .with_transaction_id(transaction.into())
                 .with_request_config(
                     RequestConfig::default()
