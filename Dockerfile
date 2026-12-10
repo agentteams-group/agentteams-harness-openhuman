@@ -238,5 +238,6 @@ COPY health_adapter.py /opt/agentteams/health_adapter.py
 RUN printf '#!/bin/sh\nexec python3 /opt/agentteams/health_adapter.py "$@"\n' > /opt/agentteams/harness-health \
     && chmod 0755 /opt/agentteams/harness-health
 
+ENV AGENTTEAMS_WORKER_SKILL_HOT_RELOAD=1
 LABEL io.agentteams.harness.prompt-source="workspace-v1"
 ENTRYPOINT ["/usr/local/bin/openhuman-worker-entrypoint.sh"]
