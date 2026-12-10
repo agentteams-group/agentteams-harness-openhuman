@@ -1,7 +1,7 @@
 //! Worker Task authority is shared with the other Harnesses; history is native.
 use super::traits::ChannelMessage;
 use crate::openhuman::inference::provider::ChatMessage;
-use matrix_sdk::{config::RequestConfig, Client, RoomState};
+use matrix_sdk::{config::RequestConfig, room::MessagesOptions, Client, RoomState};
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -829,7 +829,7 @@ async fn room_context(client: &Client, record: &Value, history: bool) -> Result<
         return Ok(Vec::new());
     }
     let page = room
-        .event_with_context(&id, false, 24u32.into(), None)
+        .event_with_context(&id, false, 0u32.into(), None)
         .await
         .map_err(|_| "Matrix source context unavailable")?;
     let original: Value = serde_json::from_str(
@@ -845,7 +845,18 @@ async fn room_context(client: &Client, record: &Value, history: bool) -> Result<
         return Err("Matrix source differs from the shared input");
     }
     let mut history = Vec::new();
-    for item in page.events_before.iter().rev() {
+    // Page backward from the verified input. A raw /context window counts
+    // timeline progress and state events against the history limit.
+    let previous = if let Some(anchor) = page.prev_batch_token {
+        let mut options = MessagesOptions::backward().from(anchor);
+        options.limit = 24u32.into();
+        options.filter.types = Some(vec!["m.room.message".into(), "m.room.encrypted".into()]);
+        options.filter.not_senders = client.user_id().map(ToOwned::to_owned).into_iter().collect();
+        room.messages(options).await.map_err(|_| "Matrix room history unavailable")?.chunk
+    } else {
+        page.events_before
+    };
+    for item in previous.iter().rev() {
         let raw: Value =
             serde_json::from_str(item.raw().json().get()).map_err(|_| "invalid history")?;
         if raw["type"] != "m.room.message" {
@@ -854,6 +865,9 @@ async fn room_context(client: &Client, record: &Value, history: bool) -> Result<
         let Some(prior) = raw["event_id"].as_str() else {
             continue;
         };
+        if prior == id.as_str() {
+            continue;
+        }
         let key = digest(&json!([room_id.as_str(), prior]));
         let accepted = rpc(json!({"action":"matrix.input","event_key":key})).await?;
         if let Some(message) = prior_room_message(room_id.as_str(), &raw, &accepted)? {
