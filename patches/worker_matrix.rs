@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 pub(super) fn event_key(room: &str, event: &str) -> String {
     format!("{:x}", Sha256::digest(json!([room, event]).to_string()))
@@ -130,6 +131,7 @@ async fn advance_gap(
     account: &OwnedUserId,
     room: &OwnedRoomId,
     gap_id: &str,
+    inbox_commit: &Mutex<()>,
 ) -> Result<(), &'static str> {
     let snapshot = rpc(json!({"action":"matrix.load"})).await?;
     let gap = &snapshot["state"]["rooms"][room.as_str()]["backfill"][gap_id];
@@ -142,11 +144,10 @@ async fn advance_gap(
         .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
         .is_some_and(|value| value.timestamp_millis() <= chrono::Utc::now().timestamp_millis());
     if expired {
-        rpc(json!({"action":"matrix.backfill","snapshot":snapshot,"page":{
+        return commit_gap_page(inbox_commit, room, gap_id, from, json!({
             "room_id":room.as_str(),"gap_id":gap_id,"from_token":from,"next_token":"",
             "inputs":[],"scanned":0,"degraded":"timeout"
-        }})).await?;
-        return Ok(());
+        })).await;
     }
     if remaining == 0 {
         return Err("exhausted history gap was not marked incomplete");
@@ -171,8 +172,28 @@ async fn advance_gap(
         page.chunk.iter().map(|e| e.raw().json().get()),
         gap["until"].as_str(),
     ).await?;
-    rpc(json!({"action":"matrix.backfill","snapshot":snapshot,"page":{"room_id":room.as_str(),"gap_id":gap_id,"from_token":from,
-             "next_token":page.end.unwrap_or_default(),"inputs":batch,"scanned":scanned}})).await?;
+    commit_gap_page(inbox_commit, room, gap_id, from, json!({
+        "room_id":room.as_str(),"gap_id":gap_id,"from_token":from,
+        "next_token":page.end.unwrap_or_default(),"inputs":batch,"scanned":scanned
+    })).await
+}
+
+async fn commit_gap_page(
+    inbox_commit: &Mutex<()>,
+    room: &OwnedRoomId,
+    gap_id: &str,
+    from: &str,
+    page: Value,
+) -> Result<(), &'static str> {
+    // Fetch and classify history outside the gate. A live sync may have
+    // advanced the inbox while the history request was in flight.
+    let _commit = inbox_commit.lock().await;
+    let snapshot = rpc(json!({"action":"matrix.load"})).await?;
+    let gap = &snapshot["state"]["rooms"][room.as_str()]["backfill"][gap_id];
+    if gap["from_token"].as_str() != Some(from) || gap_incomplete(gap) {
+        return Ok(());
+    }
+    rpc(json!({"action":"matrix.backfill","snapshot":snapshot,"page":page})).await?;
     Ok(())
 }
 
@@ -192,6 +213,35 @@ fn history_blocking(room: &Value, record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn blocked_dispatch_does_not_backpressure_the_next_inbox_batch() {
+        let (wake, notifications) = mpsc::channel(1);
+        let started = tokio::sync::Notify::new();
+        let release = tokio::sync::Notify::new();
+        let recovered = std::cell::Cell::new(0);
+        let recovery = recovery_loop(notifications, || async {
+            recovered.set(recovered.get() + 1);
+            if recovered.get() == 1 {
+                started.notify_one();
+                release.notified().await;
+            }
+            Ok(())
+        });
+
+        let sync = async {
+            wake.try_send(()).unwrap();
+            started.notified().await;
+            wake.try_send(()).unwrap();
+            assert!(matches!(wake.try_send(()), Err(mpsc::error::TrySendError::Full(()))));
+            assert_eq!(recovered.get(), 1);
+            release.notify_one();
+            drop(wake);
+        };
+        tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(sync, recovery) })
+            .await.unwrap();
+        assert_eq!(recovered.get(), 2);
+    }
 
     #[test]
     fn only_active_history_gaps_hold_new_inference_or_blocked_delivery() {
@@ -340,6 +390,7 @@ async fn recover<F, Fut>(
     target: &OwnedRoomId,
     account: &OwnedUserId,
     handle: &F,
+    inbox_commit: &Mutex<()>,
 ) -> Result<(), &'static str>
 where
     F: Fn(OriginalSyncRoomMessageEvent, Room, Value) -> Fut,
@@ -354,14 +405,19 @@ where
         if let Some(gaps) = room["gaps"].as_array() {
             for gap in gaps.iter().filter_map(Value::as_str) {
                 if let Err(error) =
-                    advance_gap(channel, client, target, account, &room_id, gap).await
+                    advance_gap(channel, client, target, account, &room_id, gap, inbox_commit).await
                 {
                     tracing::warn!("Matrix history remains pending in {id}: {error}");
                 }
             }
         }
     }
-    let snapshot = rpc(json!({"action":"matrix.load"})).await?;
+    let snapshot = {
+        // Sync publishes prompt-origin evidence before dispatch can see the
+        // newly committed input. Release the gate before processing any rows.
+        let _commit = inbox_commit.lock().await;
+        rpc(json!({"action":"matrix.load"})).await?
+    };
     // Each accepted input has its own storage key. Keep RPC response sizes
     // bounded when a Worker has accumulated many events while stopped.
     let mut records = Vec::new();
@@ -455,11 +511,43 @@ where
     let device = who
         .device_id
         .ok_or_else(|| anyhow::anyhow!("Worker Matrix device unavailable"))?;
+    let inbox_commit = Mutex::new(());
+    let (wake, notifications) = mpsc::channel(1);
+    // The queue carries a wake-up only. The Controller inbox remains the
+    // source of truth, so one queued wake covers all input received meanwhile.
+    tokio::select! {
+        result = sync_inbox(channel, client, target, account, &device, &inbox_commit, &wake) => result,
+        () = recovery_loop(notifications, || recover(channel, client, target, account, &handle, &inbox_commit)) => Ok(()),
+        () = tx.closed() => Ok(()),
+    }
+}
+
+async fn recovery_loop<F, Fut>(mut notifications: mpsc::Receiver<()>, mut recover: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), &'static str>>,
+{
+    while notifications.recv().await.is_some() {
+        if let Err(error) = recover().await {
+            tracing::warn!("Worker Matrix recovery deferred: {error}");
+        }
+    }
+}
+
+async fn sync_inbox(
+    channel: &MatrixChannel,
+    client: &MatrixSdkClient,
+    target: &OwnedRoomId,
+    account: &OwnedUserId,
+    device: &matrix_sdk::ruma::OwnedDeviceId,
+    inbox_commit: &Mutex<()>,
+    wake: &mpsc::Sender<()>,
+) -> anyhow::Result<()> {
     let mut previous_cursor = None;
     let mut uncommitted = None;
     let mut requested_from = String::new();
     let mut restore_room_state = true;
-    'polls: while !tx.is_closed() {
+    'polls: loop {
         let snapshot = match rpc(json!({"action":"matrix.start"})).await {
             Ok(v) => v,
             Err(_) => {
@@ -491,8 +579,9 @@ where
         // After transient failures, poll again from the durable cursor. A
         // duplicate SDK response must still use the original room timelines.
         let mut commit_attempts = 0;
-        let committed = loop {
+        let (committed, committing) = loop {
             commit_attempts += 1;
+            let committing = inbox_commit.lock().await;
             let commit = async {
                 let fresh = rpc(json!({"action":"matrix.load"})).await?;
                 let mut timelines = Vec::new();
@@ -524,19 +613,25 @@ where
                 Ok::<_, &'static str>(complete)
             }.await;
             match commit {
-                Ok(complete) => break complete,
+                Ok(complete) => break (complete, committing),
                 Err(error) => {
                     let fresh = rpc(json!({"action":"matrix.load"}))
                         .await
                         .map_err(anyhow::Error::msg)?;
                     let current=rpc(json!({"action":"matrix.consumer","snapshot":fresh,"account":account.as_str(),"device":device.as_str(),"format":"matrix-rust-sdk-sync-v3"})).await.map_err(anyhow::Error::msg)?;
                     if from != response.next_batch && current["token"] == response.next_batch {
-                        break true;
+                        break (true, committing);
                     }
                     anyhow::ensure!(
                         current["token"] == consumer["token"],
                         "Matrix cursor changed during native commit"
                     );
+                    drop(committing);
+                    if error == "conflict" && commit_attempts < 3 {
+                        // A concurrent execution can retire an input while
+                        // sync is saving. Retry with the current ETag first.
+                        continue;
+                    }
                     tracing::warn!("Matrix batch remains pending: {error}");
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     if commit_attempts >= 3 {
@@ -571,14 +666,12 @@ where
                 }
             }
         }
-        if let Err(error) = recover(channel, client, target, account, &handle).await {
-            tracing::warn!("Worker Matrix recovery deferred: {error}");
-        }
+        drop(committing);
+        let _ = wake.try_send(());
         if committed {
             uncommitted = None;
         } else {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
-    Ok(())
 }
