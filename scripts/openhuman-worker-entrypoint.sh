@@ -308,6 +308,9 @@ PY
     }
     # Channel turns load SOUL.md directly; the definition supplies tool scope.
     write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
+    if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
+        python3 /opt/agentteams/scripts/worker_runtime_reload.py --prepare
+    fi
     cp -a "${WORKSPACE}/skills/." "${NATIVE_WORKSPACE}/skills/"
     cat > "${NATIVE_WORKSPACE}/agents/orchestrator.toml" <<EOF
 id = "orchestrator"
@@ -465,7 +468,10 @@ log "Local->Remote sync started (PID: ${SYNC_LOCAL_PID})"
             sleep 300
         fi
         ensure_mc_credentials 2>/dev/null || true
-        if mc mirror "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/skills/" \
+        if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
+            # The runtime watcher owns assigned Skill files in this mode.
+            write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
+        elif mc mirror "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/skills/" \
             "${WORKSPACE}/skills/" --overwrite 2>/dev/null; then
             python3 /opt/agentteams/scripts/lib/agentteams_skill_warnings.py "${WORKSPACE}/skills" || true
             cp -a "${WORKSPACE}/skills/." "${NATIVE_WORKSPACE}/skills/" 2>/dev/null || log "WARNING: native skill copy failed"
