@@ -848,7 +848,8 @@ async fn room_context(client: &Client, record: &Value, history: bool) -> Result<
     // Page backward from the verified input. A raw /context window counts
     // timeline progress and state events against the history limit.
     let previous = if let Some(anchor) = page.prev_batch_token {
-        let mut options = MessagesOptions::backward().from(anchor);
+        let mut options = MessagesOptions::backward();
+        options.from = Some(anchor);
         options.limit = 24u32.into();
         options.filter.types = Some(vec!["m.room.message".into(), "m.room.encrypted".into()]);
         options.filter.not_senders = client.user_id().map(ToOwned::to_owned).into_iter().collect();
