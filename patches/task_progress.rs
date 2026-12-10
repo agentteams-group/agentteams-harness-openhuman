@@ -154,6 +154,9 @@ impl Drop for CloseOnDrop {
     }
 }
 pub(crate) async fn scope<F: Future>(run_id: String, future: F) -> F::Output {
+    if super::task_recovery::quiet_leader_intake() {
+        return future.await;
+    }
     let run_id = crate::openhuman::channels::task_recovery::progress_run_id().unwrap_or(run_id);
     let context = crate::openhuman::approval::matrix::CONTEXT
         .try_with(Arc::clone)

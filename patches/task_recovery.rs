@@ -113,6 +113,7 @@ pub(crate) struct Run {
     pub finished: AtomicBool,
     pub succeeded: AtomicBool,
     planning_control_consumed: AtomicBool,
+    leader_intake: AtomicBool,
 }
 
 pub(crate) fn enabled() -> bool {
@@ -148,6 +149,9 @@ pub(crate) async fn retire_settled_planning_control() -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn quiet_leader_intake() -> bool {
+    TASK_RUN.try_with(|run| run.leader_intake.load(Ordering::Acquire)).unwrap_or_default()
+}
 pub(crate) fn progress_run_id() -> Option<String> {
     TASK_RUN.try_with(|run| run.progress_run_id()).ok()
 }
@@ -481,6 +485,7 @@ impl Run {
             finished: AtomicBool::new(false),
             succeeded: AtomicBool::new(false),
             planning_control_consumed: AtomicBool::new(false),
+            leader_intake: AtomicBool::new(false),
         }))
     }
 
@@ -606,17 +611,18 @@ impl Run {
         if checkpoint["reply_txn"] != transaction {
             return Err("saved reply changed before native delivery");
         }
+        let mut content = super::task_progress::reply_content(
+            text,
+            transaction,
+            &self.progress_run_id(),
+            self.scope[1].as_str().filter(|_| self.message()),
+        );
+        if self.leader_intake.load(Ordering::Acquire) {
+            content.as_object_mut().unwrap().remove("org.agentteams.progress_only");
+        }
         let event_id = match plan["mode"].as_str() {
             Some("send") => room
-                .send_raw(
-                    "m.room.message",
-                    super::task_progress::reply_content(
-                        text,
-                        transaction,
-                        &self.progress_run_id(),
-                        self.scope[1].as_str().filter(|_| self.message()),
-                    ),
-                )
+                .send_raw("m.room.message", content)
                 .with_transaction_id(transaction.into())
                 .with_request_config(
                     RequestConfig::default()
@@ -668,6 +674,14 @@ impl Run {
     }
 
     pub(crate) async fn complete(&self, text: &str) -> Result<(), &'static str> {
+        let leader_result;
+        let text = if self.leader_intake.load(Ordering::Acquire) {
+            leader_result = rpc(json!({"action":"matrix.message.leader_result","identity":self.identity,"text":text})).await?;
+            let Some(answer) = leader_result.as_str() else { return Ok(()); };
+            answer
+        } else {
+            text
+        };
         // The Controller has already published the plan in this room. Finish
         // its transport trigger once the native tool transcript is checkpointed.
         if self.message() && text.trim().is_empty() && self.planning_control_consumed.load(Ordering::Acquire) {
@@ -917,7 +931,13 @@ pub(crate) async fn admit_message(
         claim["recovery"] == "deliver",
     )
     .await?;
+    let leader_intake = record["work"]["leader_intake"] == true;
+    run.leader_intake.store(leader_intake, Ordering::Release);
     if claim["recovery"] == "deliver" {
+        if leader_intake && rpc(json!({"action":"matrix.message.leader_result","identity":run.identity,
+                "text":claim["saved_result"],"saved":true})).await?.is_null() {
+            return Ok(());
+        }
         return run
             .deliver(
                 claim["saved_result"]
@@ -942,6 +962,10 @@ pub(crate) async fn admit_message(
     }
     prompt.push_str("\nNative Matrix input:\n");
     prompt.push_str(body);
+    if leader_intake {
+        prompt = rpc(json!({"action":"matrix.leader_prompt","room_id":room,"event_id":id,"text":prompt})).await?
+            .as_str().ok_or("Leader prompt unavailable")?.to_owned();
+    }
     let input = ChannelMessage {
         id: id.to_owned(),
         sender: record["input"]["sender"]

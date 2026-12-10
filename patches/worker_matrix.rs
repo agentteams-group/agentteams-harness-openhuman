@@ -38,21 +38,24 @@ pub(super) async fn admit(
     if record["input"]["sender"] != sender || record["room_id"] != room.room_id().as_str() {
         return Err("source changed");
     }
-    if record["promoted_for"].is_null()
+    let leader_intake = record["work"]["leader_intake"] == true;
+    if !leader_intake && record["promoted_for"].is_null()
         && crate::openhuman::channels::task_recovery::route_task_message(&record).await?
     {
         return Ok(());
     }
     // The shared group transport checks the room and the authorized controllers.
-    let group = !direct;
     admit_message(client, &record, key, tx, body, || {
+        if leader_intake {
+            return;
+        }
         let event_id = record["event_id"].as_str().unwrap_or_default();
         crate::openhuman::channels::matrix_direct::register(
             room.clone(), event_id.to_owned(), sender.to_owned(), inputs, source_events,
         );
         if let Some(run) = crate::openhuman::channels::matrix_direct::get(event_id) {
             run.set_transport(tx.clone());
-            run.group.enabled.store(group, std::sync::atomic::Ordering::Release);
+            run.group.enabled.store(!direct, std::sync::atomic::Ordering::Release);
         }
     })
     .await
@@ -96,7 +99,9 @@ fn classify(
         None
     };
     Ok(Some(
-        json!({"event_id":event,"intent":intent,"input":{"sender":sender,"type":raw["type"],"origin_server_ts":raw["origin_server_ts"],"content":c}}),
+        json!({"event_id":event,"intent":intent,
+            "leader_candidate":allowed && room != target && intent.is_none() && raw["unsigned"]["redacted_because"].is_null(),
+            "input":{"sender":sender,"type":raw["type"],"origin_server_ts":raw["origin_server_ts"],"content":c}}),
     ))
 }
 
