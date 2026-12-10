@@ -107,6 +107,8 @@ RUN git -C /build/openhuman-src apply /tmp/workspace-prompt.patch
 COPY patches/prompt_origin.rs /build/openhuman-src/src/openhuman/channels/prompt_origin.rs
 COPY patches/prompt-shell.patch /tmp/prompt-shell.patch
 RUN git -C /build/openhuman-src apply /tmp/prompt-shell.patch
+COPY patches/worker-runtime-hot-reload.patch /tmp/worker-runtime-hot-reload.patch
+RUN git -C /build/openhuman-src apply /tmp/worker-runtime-hot-reload.patch
 
 WORKDIR /build/openhuman-src
 
@@ -194,7 +196,7 @@ RUN cp /opt/agentteams/scripts/lib/mc-wrapper.sh /usr/local/bin/mc \
 COPY scripts/openhuman-worker-entrypoint.sh /usr/local/bin/
 COPY scripts/openhuman-prompt-shell.py /opt/agentteams/scripts/
 COPY scripts/agent-tools-path.sh /etc/profile.d/agent-tools-path.sh
-COPY scripts/configure-teamharness.py /opt/agentteams/scripts/configure-teamharness.py
+COPY scripts/configure-teamharness.py scripts/worker_runtime_reload.py /opt/agentteams/scripts/
 COPY --from=agentteams plugins/teamharness/ /opt/agentteams/plugins/teamharness/
 RUN chmod +x /usr/local/bin/openhuman-worker-entrypoint.sh
 
