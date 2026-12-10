@@ -1,7 +1,7 @@
 //! Worker Task authority is shared with the other Harnesses; history is native.
 use super::traits::ChannelMessage;
 use crate::openhuman::inference::provider::ChatMessage;
-use matrix_sdk::{config::RequestConfig, Client, RoomState};
+use matrix_sdk::{config::RequestConfig, room::MessagesOptions, Client, RoomState};
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -762,6 +762,37 @@ fn same_input(event: &Value, record: &Value) -> bool {
             .is_none_or(|id| id == &record["room_id"])
 }
 
+fn prior_room_message(room: &str, event: &Value, accepted: &Value) -> Result<Option<Value>, &'static str> {
+    let projected;
+    let record = if let Some(expected) = accepted["retired_content_sha256"].as_str() {
+        let mut content = event["content"].clone();
+        content.sort_all_objects();
+        // The Controller hashes Go's encoding/json output, including HTML escapes.
+        let encoded = content.to_string().replace('<', "\\u003c").replace('>', "\\u003e")
+            .replace('&', "\\u0026").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+        if format!("{:x}", Sha256::digest(encoded)) != expected {
+            return Ok(None);
+        }
+        projected = {
+            let mut record = accepted.clone();
+            let Some(fields) = record.as_object_mut() else { return Ok(None) };
+            fields.remove("retired_content_sha256");
+            record["input"]["content"] = content;
+            record
+        };
+        &projected
+    } else {
+        accepted
+    };
+    if !business_history_input(record) {
+        return Ok(None);
+    }
+    if record["room_id"] != room || !same_input(event, record) {
+        return Err("Matrix history differs from the shared input");
+    }
+    Ok(Some(json!({"event_id":event["event_id"],"sender":event["sender"],"body":event["content"]["body"]})))
+}
+
 pub(crate) fn gap_incomplete(gap: &Value) -> bool {
     !gap["from_token"].as_str().is_some_and(|token| !token.is_empty())
         || gap["boundary"] == true
@@ -798,7 +829,7 @@ async fn room_context(client: &Client, record: &Value, history: bool) -> Result<
         return Ok(Vec::new());
     }
     let page = room
-        .event_with_context(&id, false, 24u32.into(), None)
+        .event_with_context(&id, false, 0u32.into(), None)
         .await
         .map_err(|_| "Matrix source context unavailable")?;
     let original: Value = serde_json::from_str(
@@ -814,7 +845,19 @@ async fn room_context(client: &Client, record: &Value, history: bool) -> Result<
         return Err("Matrix source differs from the shared input");
     }
     let mut history = Vec::new();
-    for item in page.events_before.iter().rev() {
+    // Page backward from the verified input. A raw /context window counts
+    // timeline progress and state events against the history limit.
+    let previous = if let Some(anchor) = page.prev_batch_token {
+        let mut options = MessagesOptions::backward();
+        options.from = Some(anchor);
+        options.limit = 24u32.into();
+        options.filter.types = Some(vec!["m.room.message".into(), "m.room.encrypted".into()]);
+        options.filter.not_senders = client.user_id().map(ToOwned::to_owned).into_iter().collect();
+        room.messages(options).await.map_err(|_| "Matrix room history unavailable")?.chunk
+    } else {
+        page.events_before
+    };
+    for item in previous.iter().rev() {
         let raw: Value =
             serde_json::from_str(item.raw().json().get()).map_err(|_| "invalid history")?;
         if raw["type"] != "m.room.message" {
@@ -823,15 +866,13 @@ async fn room_context(client: &Client, record: &Value, history: bool) -> Result<
         let Some(prior) = raw["event_id"].as_str() else {
             continue;
         };
+        if prior == id.as_str() {
+            continue;
+        }
         let key = digest(&json!([room_id.as_str(), prior]));
         let accepted = rpc(json!({"action":"matrix.input","event_key":key})).await?;
-        if business_history_input(&accepted) {
-            if !same_input(&raw, &accepted) {
-                return Err("Matrix history differs from the shared input");
-            }
-            history.push(
-                json!({"event_id":prior,"sender":raw["sender"],"body":raw["content"]["body"]}),
-            );
+        if let Some(message) = prior_room_message(room_id.as_str(), &raw, &accepted)? {
+            history.push(message);
         }
     }
     let reply_to = original
@@ -1258,6 +1299,23 @@ mod tests {
         input["retired_content_sha256"] = json!("a".repeat(64));
         input["input"]["content"] = Value::Null;
         assert!(!business_history_input(&input));
+    }
+
+    #[test]
+    fn previously_accepted_matrix_text_can_restore_context_after_compaction() {
+        let mut event = json!({"event_id":"$prior","sender":"@human:test","type":"m.room.message",
+            "room_id":"!dm:test","content":{"msgtype":"m.text","body":"旧代号 <A>&B"}});
+        let mut input = json!({"event_id":"$prior","intent":"message","room_id":"!dm:test",
+            "input":{"sender":"@human:test","type":"m.room.message","content":null},
+            "retired_content_sha256":format!("{:x}", Sha256::digest(
+                r#"{"body":"旧代号 \u003cA\u003e\u0026B","msgtype":"m.text"}"#))});
+        assert_eq!(prior_room_message("!dm:test", &event, &input).unwrap().unwrap()["body"], "旧代号 <A>&B");
+        assert!(prior_room_message("!another:test", &event, &input).is_err());
+        input["intent"] = json!("control");
+        assert!(prior_room_message("!dm:test", &event, &input).unwrap().is_none());
+        input["intent"] = json!("message");
+        event["content"]["body"] = json!("different bytes");
+        assert!(prior_room_message("!dm:test", &event, &input).unwrap().is_none());
     }
 
     #[test]

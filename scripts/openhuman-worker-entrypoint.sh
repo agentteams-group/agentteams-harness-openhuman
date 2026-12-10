@@ -251,6 +251,12 @@ EOF
 
 log "config.toml generated at ${WORKSPACE}/config.toml"
 
+# The native Matrix turn reads one complete projection for its whole lifetime.
+if [ -n "${AGENTTEAMS_STORAGE_PREFIX:-}" ] && [ -f "${TEAMHARNESS_RUNTIME_CONFIG}" ] &&
+    [ "${AGENTTEAMS_AGENT_ROLE:-}" != "manager" ]; then
+    export AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW="${WORKSPACE}/runtime/openhuman-turn.json"
+fi
+
 if [ -n "${WORKER_NAME}" ]; then
     # Native channel turns route through orchestrator, whose builtin definition
     # omits workspace identity and shell tools. Bind your assigned role explicitly.
@@ -280,6 +286,9 @@ if [ -n "${WORKER_NAME}" ]; then
         fi
         printf '\nUse file_write to create files. Your shell policy blocks environment-variable expansion and output redirection; use literal paths with mc for uploads.\n'
         printf '\n普通会话中，你的文件工具以 %s 为默认工作区。准备好的 Task 中，文件工具的相对路径以当前 outputDirectory 为基准；你直接使用文件名或框架给出的完整绝对输出路径，不要把 shared/tasks/ 前缀再次拼到相对路径中。终端命令使用相同文件的完整绝对路径。\n' "${NATIVE_WORKSPACE}"
+        if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
+            return
+        fi
         python3 - "${WORKSPACE}" <<'PY'
 from pathlib import Path
 import sys
@@ -299,6 +308,9 @@ PY
     }
     # Channel turns load SOUL.md directly; the definition supplies tool scope.
     write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
+    if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
+        python3 /opt/agentteams/scripts/worker_runtime_reload.py --prepare
+    fi
     cp -a "${WORKSPACE}/skills/." "${NATIVE_WORKSPACE}/skills/"
     cat > "${NATIVE_WORKSPACE}/agents/orchestrator.toml" <<EOF
 id = "orchestrator"
@@ -456,7 +468,10 @@ log "Local->Remote sync started (PID: ${SYNC_LOCAL_PID})"
             sleep 300
         fi
         ensure_mc_credentials 2>/dev/null || true
-        if mc mirror "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/skills/" \
+        if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
+            # The runtime watcher owns assigned Skill files in this mode.
+            write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
+        elif mc mirror "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/skills/" \
             "${WORKSPACE}/skills/" --overwrite 2>/dev/null; then
             python3 /opt/agentteams/scripts/lib/agentteams_skill_warnings.py "${WORKSPACE}/skills" || true
             cp -a "${WORKSPACE}/skills/." "${NATIVE_WORKSPACE}/skills/" 2>/dev/null || log "WARNING: native skill copy failed"
@@ -473,6 +488,11 @@ log "Local->Remote sync started (PID: ${SYNC_LOCAL_PID})"
     done
 ) &
 SYNC_REMOTE_PID=$!
+RUNTIME_RELOAD_PID=""
+if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
+    python3 /opt/agentteams/scripts/worker_runtime_reload.py &
+    RUNTIME_RELOAD_PID=$!
+fi
 log "Remote->Local fallback sync started (PID: ${SYNC_REMOTE_PID})"
 
 # ============================================================
@@ -482,7 +502,7 @@ log "Remote->Local fallback sync started (PID: ${SYNC_REMOTE_PID})"
 # Graceful shutdown handler
 cleanup() {
     log "Shutting down..."
-    kill ${CORE_PID} ${SYNC_LOCAL_PID} ${SYNC_REMOTE_PID} 2>/dev/null || true
+    kill ${CORE_PID} ${SYNC_LOCAL_PID} ${SYNC_REMOTE_PID} ${RUNTIME_RELOAD_PID} 2>/dev/null || true
     wait ${CORE_PID} 2>/dev/null || true
     log "Shutdown complete"
 }
