@@ -334,16 +334,8 @@ mod tests {
     use std::sync::Mutex;
     #[test]
     fn saved_business_reply_keeps_the_native_process_identity_without_another_receipt() {
-        let content = reply_content(
-            "独立验证通过，已交付 calc.py。",
-            "own-transaction",
-            "own-run",
-            Some("$original"),
-        );
-        assert_eq!(
-            content["m.relates_to"]["m.in_reply_to"]["event_id"],
-            "$original"
-        );
+        let content = reply_content("独立验证通过，已交付 calc.py。", "own-transaction", "own-run", Some("$original"));
+        assert_eq!(content["m.relates_to"]["m.in_reply_to"]["event_id"], "$original");
         assert_eq!(content["org.agentteams.run_id"], "own-run");
         assert_eq!(content["body"], "独立验证通过，已交付 calc.py。");
         assert_eq!(content["msgtype"], "m.text");
@@ -355,21 +347,12 @@ mod tests {
     #[tokio::test]
     async fn successful_task_phase_keeps_its_run_without_an_extra_quiet_notice() {
         let channel = Arc::new(Matrix::default());
-        let context = Arc::new(Context {
-            channel: channel.clone(),
-            room: "!own".into(),
-            sender: "@human".into(),
-        });
-        crate::openhuman::approval::matrix::CONTEXT
-            .scope(
-                context,
-                scope("test-run".into(), async {
-                    assert_eq!(run_id().as_deref(), Some("test-run"));
-                    thinking(Some("核对文件")).await;
-                    phase_completed();
-                }),
-            )
-            .await;
+        let context = Arc::new(Context { channel: channel.clone(), room: "!own".into(), sender: "@human".into() });
+        crate::openhuman::approval::matrix::CONTEXT.scope(context, scope("test-run".into(), async {
+            assert_eq!(run_id().as_deref(), Some("test-run"));
+            thinking(Some("核对文件")).await;
+            phase_completed();
+        })).await;
         assert_eq!(channel.sent.lock().unwrap().len(), 1);
     }
     #[derive(Default)]
@@ -427,6 +410,7 @@ mod tests {
                     &json!({"path":"index.html","api_key":"sensitive-value"}),
                 )
                 .await;
+                *display.supplement.lock().unwrap() = Some("$supplement".into());
                 let second = start("two", "read", &json!({"path":"missing.html"})).await;
                 finish(second, "not found", false).await;
                 finish(first, "<html>ok</html>", true).await;
@@ -440,6 +424,8 @@ mod tests {
         assert_eq!(block(0)["content"], "独立检查页面。");
         assert_eq!(block(3)["tool_call_id"], "two");
         assert_eq!(block(3)["status"], "failed");
+        assert_eq!(content(3)["org.agentteams.run"]["supplement_event_id"], "$supplement");
+        assert!(content(4)["org.agentteams.run"].get("supplement_event_id").is_none());
         assert_eq!(block(4)["tool_call_id"], "one");
         assert_eq!(block(4)["status"], "succeeded");
         assert_eq!(block(4)["arguments"]["api_key"], "[REDACTED]");
@@ -447,13 +433,12 @@ mod tests {
         assert_eq!(rows[3]["m.relates_to"]["event_id"], "$3");
         assert_eq!(rows[4]["m.relates_to"]["event_id"], "$2");
         assert_eq!(block(5)["kind"], "quiet");
-        assert!(
-            rows.iter()
-                .enumerate()
-                .all(|(i, _)| content(i)["org.agentteams.progress_only"] == true
-                    && content(i)["org.agentteams.run"]["run_id"] == "own-run"
-                    && content(i)["m.mentions"]["user_ids"] == json!([]))
-        );
+        assert!(rows
+            .iter()
+            .enumerate()
+            .all(|(i, _)| content(i)["org.agentteams.progress_only"] == true
+                && content(i)["org.agentteams.run"]["run_id"] == "own-run"
+                && content(i)["m.mentions"]["user_ids"] == json!([])));
     }
 
     #[tokio::test]
