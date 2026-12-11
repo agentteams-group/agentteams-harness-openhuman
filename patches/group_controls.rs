@@ -8,6 +8,12 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+pub(super) fn supplement_text(event: &str, body: &str) -> String {
+    format!("[Matrix {event}]\nThis is a supplement to the current request. \
+        Keep earlier requirements unless the user explicitly changes them and preserve completed work. \
+        Address the original request and all applicable supplements in one final response.\n\n{body}")
+}
+
 #[derive(Default)]
 pub(crate) struct GroupControls {
     pub enabled: AtomicBool,
@@ -20,21 +26,38 @@ pub(crate) struct GroupControls {
 
 impl GroupControls {
     pub async fn start(&self, run: &Arc<DirectRun>) {
-        let message_run = super::super::task_recovery::get(&run.id)
+        let execution = super::super::task_recovery::get(&run.id);
+        let message_run = execution
+            .as_ref()
             .map_or_else(|| run.id.clone(), |execution| execution.progress_run_id());
-        if let Ok(scope) = rpc(
-            json!({"action":"matrix.group.start","room_id":run.room.room_id().as_str(),
-            "sender":run.sender,"message_run":message_run}),
-        )
-        .await
-        {
-            if scope.is_object() {
-                *self.scope.lock().unwrap() = Some(scope);
-                let run = run.clone();
-                *self.watcher.lock().unwrap() =
-                    Some(tokio::spawn(async move { run.group.watch(&run).await }));
+        let task = execution
+            .as_ref()
+            .and_then(|execution| execution.group_task_identity());
+        let start = json!({"action":"matrix.group.start","room_id":run.room.room_id().as_str(),
+            "sender":run.sender,"message_run":message_run,"task":task});
+        let run = run.clone();
+        *self.watcher.lock().unwrap() = Some(tokio::spawn(async move {
+            loop {
+                let scope = tokio::select! {
+                    _ = run.group.closing.cancelled() => return,
+                    scope = rpc(start.clone()) => scope,
+                };
+                if let Ok(value) = scope {
+                    if value.is_object() {
+                        *run.group.scope.lock().unwrap() = Some(value);
+                        break;
+                    }
+                }
+                if start["task"].is_null() {
+                    return;
+                }
+                tokio::select! {
+                    _ = run.group.closing.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
             }
-        }
+            run.group.watch(&run).await;
+        }));
     }
 
     async fn watch(&self, run: &DirectRun) {
@@ -80,6 +103,7 @@ impl GroupControls {
         }
         if control["action"] == "stop" {
             *self.stop.lock().unwrap() = Some(control.clone());
+            crate::openhuman::channels::prompt_origin::revoke(&run.id);
             run.cancel.cancel();
         } else {
             let id = control["event_id"]
@@ -94,7 +118,7 @@ impl GroupControls {
                 .insert(id.to_owned(), control.clone());
             if !run.steer(id, body).await {
                 self.pending.lock().unwrap().remove(id);
-                self.settle(control, "rejected", "run_ended").await?;
+                self.settle(control, "rejected", "run_ending").await?;
             }
         }
         Ok(())
@@ -116,19 +140,36 @@ impl GroupControls {
             let _ = watcher.await;
         }
         let stop = self.stop.lock().unwrap().take();
+        let scope = self.scope.lock().unwrap().clone();
+        let mut stopped = run.cancel.is_cancelled();
         if let Some(control) = stop {
-            let _ = self.settle(&control, "stopped", "").await;
+            if scope
+                .as_ref()
+                .is_some_and(|value| value["task"].is_object())
+            {
+                stopped = rpc(json!({"action":"matrix.group.task_stop","scope":scope}))
+                    .await
+                    .is_ok_and(|result| result == true);
+            }
+            let (status, reason) = if stopped {
+                ("stopped", "")
+            } else {
+                ("rejected", "task_report_unconfirmed")
+            };
+            let _ = self.settle(&control, status, reason).await;
         }
         for event in undelivered {
             let control = self.pending.lock().unwrap().remove(event);
             if let Some(control) = control {
-                let _ = self.settle(&control, "rejected", "run_ended").await;
+                let _ = self.settle(&control, "rejected", "run_ending").await;
             }
         }
         let scope = self.scope.lock().unwrap().take();
         if let Some(scope) = scope {
-            let status = if run.cancel.is_cancelled() {
+            let status = if stopped {
                 "stopped"
+            } else if run.cancel.is_cancelled() {
+                "failed"
             } else {
                 "completed"
             };

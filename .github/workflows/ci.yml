@@ -74,6 +74,10 @@ jobs:
           git -C native apply "$GITHUB_WORKSPACE/patches/unified-hitl.patch"
           cp patches/task_progress.rs native/src/openhuman/channels/task_progress.rs
           git -C native apply "$GITHUB_WORKSPACE/patches/matrix-progress.patch"
+          git -C native apply "$GITHUB_WORKSPACE/patches/workspace-prompt.patch"
+          cp patches/prompt_origin.rs native/src/openhuman/channels/prompt_origin.rs
+          git -C native apply "$GITHUB_WORKSPACE/patches/prompt-shell.patch"
+          git -C native apply "$GITHUB_WORKSPACE/patches/worker-runtime-hot-reload.patch"
       - name: Verify native Matrix controls and tool cleanup
         working-directory: native
         run: |

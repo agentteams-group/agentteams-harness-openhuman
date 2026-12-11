@@ -1,4 +1,7 @@
 #!/bin/bash
+if [ -r /etc/profile.d/agent-tools-path.sh ]; then
+    . /etc/profile.d/agent-tools-path.sh
+fi
 if [ "${AGENTTEAMS_LOG_CAPTURED:-}" != "1" ]; then
     exec python3 "${AGENTTEAMS_LOG_LIB_DIR:-/opt/agentteams/scripts/lib}/runtime_supervisor.py" --runtime openhuman -- bash "$0" "$@"
 fi
@@ -95,6 +98,16 @@ ensure_mc_credentials 2>/dev/null || true
 # The native workspace uses a link to the Worker shared directory.
 # Older Harnesses can leave separate cached Task records under this prefix.
 WORKER_PULL_EXCLUDES=(--exclude "credentials/**" --exclude "workspace/shared/**")
+mkdir -p "${WORKSPACE}/runtime"
+mc cp "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/runtime/runtime.yaml" \
+    "${TEAMHARNESS_RUNTIME_CONFIG}" 2>/dev/null || true
+AGENTTEAMS_WORKSPACE_PROMPT=$(python3 /opt/agentteams/scripts/lib/agentteams_workspace_prompt.py \
+    --enabled "${TEAMHARNESS_RUNTIME_CONFIG}")
+export AGENTTEAMS_WORKSPACE_PROMPT
+if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" = true ]; then
+    WORKER_PULL_EXCLUDES+=(--exclude "AGENTS.md" --exclude "SOUL.md" --exclude "IDENTITY.md")
+    unset OPENHUMAN_PROMPT_DUMP_DIR
+fi
 mc mirror "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/" "${WORKSPACE}/" \
     --overwrite "${WORKER_PULL_EXCLUDES[@]}" 2>/dev/null || true
 mc mirror "${AGENTTEAMS_STORAGE_PREFIX}/shared/" "${WORKSPACE}/shared/" \
@@ -111,7 +124,8 @@ touch "${PULL_MARKER}"
 
 # Verify essential files
 RETRY=0
-while [ ! -f "${WORKSPACE}/SOUL.md" ] || [ ! -f "${WORKSPACE}/AGENTS.md" ]; do
+while [ "${AGENTTEAMS_WORKSPACE_PROMPT}" != true ] && \
+      { [ ! -f "${WORKSPACE}/SOUL.md" ] || [ ! -f "${WORKSPACE}/AGENTS.md" ]; }; do
     RETRY=$((RETRY + 1))
     if [ "${RETRY}" -gt 6 ]; then
         log "WARNING: SOUL.md or AGENTS.md not found after retries. Continuing without them."
@@ -133,8 +147,8 @@ log "Worker config pulled successfully"
 # ============================================================
 # Step 3: Generate config.toml from your standard Worker configuration
 # ============================================================
-# The Controller writes Manager Matrix transport and model settings to openclaw.json.
-# Workers and installations with only a runtime record project their native input from YAML.
+# A Manager uses the Controller-projected Matrix transport when present.
+# Workers and YAML-only installations project their native input from the runtime record.
 log "Generating OpenHuman config.toml..."
 
 OPENCLAW_JSON="${WORKSPACE}/openclaw.json"
@@ -184,6 +198,16 @@ BRIDGE_HOMESERVER="${BRIDGE_HOMESERVER:-${AGENTTEAMS_MATRIX_URL:-${MATRIX_HOMESE
 BRIDGE_ACCESS_TOKEN="${BRIDGE_ACCESS_TOKEN:-${AGENTTEAMS_WORKER_MATRIX_TOKEN:-${MATRIX_ACCESS_TOKEN:-}}}"
 BRIDGE_ROOM_ID="${BRIDGE_ROOM_ID:-${AGENTTEAMS_WORKER_ROOM_ID:-${MATRIX_HOME_ROOM_ID:-}}}"
 BRIDGE_USER_ID="${BRIDGE_USER_ID:-${AGENTTEAMS_MATRIX_USER_ID:-${MATRIX_USER_ID:-}}}"
+if [ -n "${AGENTTEAMS_OPENHUMAN_PROMPT_ORIGIN_SIGNER:-}" ] && [ "${AGENTTEAMS_AGENT_ROLE:-}" = team_leader ]; then
+    AGENTTEAMS_OPENHUMAN_PROMPT_ROOM=$(python3 - "${WORKSPACE}/runtime/runtime.yaml" <<'PY'
+import sys
+import yaml
+with open(sys.argv[1]) as stream:
+    print(yaml.safe_load(stream)["team"]["teamRoomId"])
+PY
+)
+    export AGENTTEAMS_OPENHUMAN_PROMPT_ROOM
+fi
 
 # LLM fallback: AGENTTEAMS_AI_GATEWAY_URL is the base host (no /v1 suffix);
 # AGENTTEAMS_WORKER_GATEWAY_KEY is the Higress consumer key for this worker.
@@ -227,6 +251,12 @@ EOF
 
 log "config.toml generated at ${WORKSPACE}/config.toml"
 
+# The native Matrix turn reads one complete projection for its whole lifetime.
+if [ -n "${AGENTTEAMS_STORAGE_PREFIX:-}" ] && [ -f "${TEAMHARNESS_RUNTIME_CONFIG}" ] &&
+    [ "${AGENTTEAMS_AGENT_ROLE:-}" != "manager" ]; then
+    export AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW="${WORKSPACE}/runtime/openhuman-turn.json"
+fi
+
 if [ -n "${WORKER_NAME}" ]; then
     # Native channel turns route through orchestrator, whose builtin definition
     # omits workspace identity and shell tools. Bind your assigned role explicitly.
@@ -235,16 +265,30 @@ if [ -n "${WORKER_NAME}" ]; then
     NATIVE_WORKSPACE="${WORKSPACE}/workspace"
     mkdir -p "${NATIVE_WORKSPACE}/agents" "${NATIVE_WORKSPACE}/skills"
     write_member_prompt() {
-        cat "${WORKSPACE}/AGENTS.md"
+        if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" = true ]; then
+            local bundle="${AGENTTEAMS_PLUGIN_DIR:-/opt/agentteams/plugins/teamharness}/prompts"
+            case "${NATIVE_ROLE}" in
+                manager) cat "${bundle}/manager/AGENTS.md" ;;
+                leader|team_leader) cat "${bundle}/team/TEAMS.md" "${bundle}/agent/leader.md" ;;
+                worker) cat "${bundle}/team/TEAMS.md" "${bundle}/agent/worker.md" ;;
+            esac
+        else
+            cat "${WORKSPACE}/AGENTS.md"
+        fi
         printf '\nController member context:\nmember.name: %s\nmember.role: %s\nmember.personalRoomId: %s\nmember.matrixUserId: %s\n' \
             "${WORKER_CR_NAME}" "${NATIVE_ROLE}" "${BRIDGE_ROOM_ID}" "${BRIDGE_USER_ID}"
-        printf '\nYour existing personality:\n'
-        cat "${WORKSPACE}/SOUL.md"
+        if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" != true ]; then
+            printf '\nYour existing personality:\n'
+            cat "${WORKSPACE}/SOUL.md"
+        fi
         if [ -n "${AGENTTEAMS_STORAGE_PREFIX:-}" ]; then
             printf '\nYour shared storage prefix: %s\n' "${AGENTTEAMS_STORAGE_PREFIX}"
         fi
         printf '\nUse file_write to create files. Your shell policy blocks environment-variable expansion and output redirection; use literal paths with mc for uploads.\n'
         printf '\n普通会话中，你的文件工具以 %s 为默认工作区。准备好的 Task 中，文件工具的相对路径以当前 outputDirectory 为基准；你直接使用文件名或框架给出的完整绝对输出路径，不要把 shared/tasks/ 前缀再次拼到相对路径中。终端命令使用相同文件的完整绝对路径。\n' "${NATIVE_WORKSPACE}"
+        if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
+            return
+        fi
         python3 - "${WORKSPACE}" <<'PY'
 from pathlib import Path
 import sys
@@ -264,6 +308,9 @@ PY
     }
     # Channel turns load SOUL.md directly; the definition supplies tool scope.
     write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
+    if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
+        python3 /opt/agentteams/scripts/worker_runtime_reload.py --prepare
+    fi
     cp -a "${WORKSPACE}/skills/." "${NATIVE_WORKSPACE}/skills/"
     cat > "${NATIVE_WORKSPACE}/agents/orchestrator.toml" <<EOF
 id = "orchestrator"
@@ -388,6 +435,9 @@ HANDOFF_DIR=".agentteams/native-handoffs"
                 --overwrite --exclude "spec.md" --exclude "base/" "${TASK_SYNC_EXCLUDES[@]}" 2>/dev/null || true
             # Push SOUL.md/AGENTS.md only if agent modified them
             for _mf in SOUL.md AGENTS.md MEMORY.md; do
+                if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" = true ] && [ "${_mf}" != MEMORY.md ]; then
+                    continue
+                fi
                 if [ -f "${WORKSPACE}/${_mf}" ] && [ "${WORKSPACE}/${_mf}" -nt "${PULL_MARKER}" ]; then
                     mc cp "${WORKSPACE}/${_mf}" \
                         "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/${_mf}" 2>/dev/null || true
@@ -407,14 +457,19 @@ log "Local->Remote sync started (PID: ${SYNC_LOCAL_PID})"
             if mc cp "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/openclaw.json" "${WORKSPACE}/openclaw.json.next" 2>/dev/null; then
                 mv "${WORKSPACE}/openclaw.json.next" "${WORKSPACE}/openclaw.json"
             fi
-            mc cp "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/AGENTS.md" "${WORKSPACE}/AGENTS.md" 2>/dev/null || true
+            if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" != true ]; then
+                mc cp "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/AGENTS.md" "${WORKSPACE}/AGENTS.md" 2>/dev/null || true
+            fi
             write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
             cp -a "${WORKSPACE}/skills/." "${NATIVE_WORKSPACE}/skills/"
         else
             sleep 300
         fi
         ensure_mc_credentials 2>/dev/null || true
-        if mc mirror "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/skills/" \
+        if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
+            # The runtime watcher owns assigned Skill files in this mode.
+            write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
+        elif mc mirror "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/skills/" \
             "${WORKSPACE}/skills/" --overwrite 2>/dev/null; then
             python3 /opt/agentteams/scripts/lib/agentteams_skill_warnings.py "${WORKSPACE}/skills" || true
             cp -a "${WORKSPACE}/skills/." "${NATIVE_WORKSPACE}/skills/" 2>/dev/null || log "WARNING: native skill copy failed"
@@ -431,6 +486,11 @@ log "Local->Remote sync started (PID: ${SYNC_LOCAL_PID})"
     done
 ) &
 SYNC_REMOTE_PID=$!
+RUNTIME_RELOAD_PID=""
+if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
+    python3 /opt/agentteams/scripts/worker_runtime_reload.py &
+    RUNTIME_RELOAD_PID=$!
+fi
 log "Remote->Local fallback sync started (PID: ${SYNC_REMOTE_PID})"
 
 # ============================================================
@@ -440,7 +500,7 @@ log "Remote->Local fallback sync started (PID: ${SYNC_REMOTE_PID})"
 # Graceful shutdown handler
 cleanup() {
     log "Shutting down..."
-    kill ${CORE_PID} ${SYNC_LOCAL_PID} ${SYNC_REMOTE_PID} 2>/dev/null || true
+    kill ${CORE_PID} ${SYNC_LOCAL_PID} ${SYNC_REMOTE_PID} ${RUNTIME_RELOAD_PID} 2>/dev/null || true
     wait ${CORE_PID} 2>/dev/null || true
     log "Shutdown complete"
 }

@@ -102,6 +102,13 @@ RUN git -C /build/openhuman-src apply /tmp/unified-hitl.patch
 COPY patches/task_progress.rs /build/openhuman-src/src/openhuman/channels/task_progress.rs
 COPY patches/matrix-progress.patch /tmp/matrix-progress.patch
 RUN git -C /build/openhuman-src apply /tmp/matrix-progress.patch
+COPY patches/workspace-prompt.patch /tmp/workspace-prompt.patch
+RUN git -C /build/openhuman-src apply /tmp/workspace-prompt.patch
+COPY patches/prompt_origin.rs /build/openhuman-src/src/openhuman/channels/prompt_origin.rs
+COPY patches/prompt-shell.patch /tmp/prompt-shell.patch
+RUN git -C /build/openhuman-src apply /tmp/prompt-shell.patch
+COPY patches/worker-runtime-hot-reload.patch /tmp/worker-runtime-hot-reload.patch
+RUN git -C /build/openhuman-src apply /tmp/worker-runtime-hot-reload.patch
 
 WORKDIR /build/openhuman-src
 
@@ -187,7 +194,9 @@ RUN cp /opt/agentteams/scripts/lib/mc-wrapper.sh /usr/local/bin/mc \
 
 # Copy OpenHuman worker entrypoint
 COPY scripts/openhuman-worker-entrypoint.sh /usr/local/bin/
-COPY scripts/configure-teamharness.py /opt/agentteams/scripts/configure-teamharness.py
+COPY scripts/openhuman-prompt-shell.py /opt/agentteams/scripts/
+COPY scripts/agent-tools-path.sh /etc/profile.d/agent-tools-path.sh
+COPY scripts/configure-teamharness.py scripts/worker_runtime_reload.py /opt/agentteams/scripts/
 COPY --from=agentteams plugins/teamharness/ /opt/agentteams/plugins/teamharness/
 RUN chmod +x /usr/local/bin/openhuman-worker-entrypoint.sh
 
@@ -229,4 +238,6 @@ COPY health_adapter.py /opt/agentteams/health_adapter.py
 RUN printf '#!/bin/sh\nexec python3 /opt/agentteams/health_adapter.py "$@"\n' > /opt/agentteams/harness-health \
     && chmod 0755 /opt/agentteams/harness-health
 
+ENV AGENTTEAMS_WORKER_SKILL_HOT_RELOAD=1
+LABEL io.agentteams.harness.prompt-source="workspace-v1"
 ENTRYPOINT ["/usr/local/bin/openhuman-worker-entrypoint.sh"]

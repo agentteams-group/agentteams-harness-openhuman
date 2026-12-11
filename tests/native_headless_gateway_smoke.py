@@ -73,21 +73,23 @@ def run(env, *args, check=True):
     return result
 
 
-def configure(root, endpoint, *, managed=False):
+def configure(root, endpoint, *, managed=False, matrix=None):
     private = root / "workspace"
     actions = private / "actions"
     private.mkdir(); actions.mkdir()
     runtime = root / "runtime/runtime.yaml"
     runtime.parent.mkdir()
+    matrix = matrix or {"homeserver": "http://matrix.invalid", "user_id": "@worker:test",
+                        "room_id": "!home:test", "access_token": "synthetic-matrix"}
     runtime.write_text(yaml.safe_dump({"apiVersion": "agentteams.io/v1beta1", "kind": "MemberRuntimeConfig",
-        "member": {"runtime": "openhuman", "runtimeName": "worker", "matrixUserId": "@worker:test", "personalRoomId": "!home:test"},
+        "member": {"runtime": "openhuman", "runtimeName": "worker", "matrixUserId": matrix["user_id"], "personalRoomId": matrix["room_id"]},
         "storage": {"memberPrefix": "agents/worker"},
-        "matrix": {"transport": {"homeserver": "http://matrix.invalid", "dm": {"policy": "open"}}},
+        "matrix": {"transport": {"homeserver": matrix["homeserver"], "dm": matrix.get("dm", {"policy": "open"})}},
         "desired": {"skills": ["fixture-skill"], "model": {"model": "fixture-model", "gatewayUrl": endpoint}},
         "credentials": {"matrixTokenEnv": "SMOKE_MATRIX_BINDING", "gatewayKeyEnv": "SMOKE_MODEL_BINDING"}}))
     env = {**os.environ, "WORKSPACE": str(root), "HOME": str(root), "OPENHUMAN_WORKSPACE": str(root),
         "OPENHUMAN_ACTION_DIR": str(actions), "OPENHUMAN_CONFIG": str(root / "config.toml"),
-        "AGENTTEAMS_WORKER_NAME": "worker", "AGENTTEAMS_WORKER_HOME": str(root), "WORKER_NAME": "worker", "WORKER_CR_NAME": "worker", "SMOKE_MATRIX_BINDING": "synthetic-matrix", "SMOKE_MODEL_BINDING": KEY,
+        "AGENTTEAMS_WORKER_NAME": "worker", "AGENTTEAMS_WORKER_HOME": str(root), "WORKER_NAME": "worker", "WORKER_CR_NAME": "worker", "SMOKE_MATRIX_BINDING": matrix["access_token"], "SMOKE_MODEL_BINDING": KEY,
         "LOCAL_OPENAI_URL": endpoint + "/v1", "RUST_LOG": "error", "AGENTTEAMS_OTEL_ENABLED": "false"}
     for key in ("AGENTTEAMS_CONTROLLER_URL", "AGENTTEAMS_AUTH_TOKEN", "AGENTTEAMS_AUTH_TOKEN_FILE"):
         env.pop(key, None)

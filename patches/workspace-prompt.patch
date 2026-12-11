@@ -1,0 +1,36 @@
+diff --git a/src/openhuman/channels/runtime/dispatch.rs b/src/openhuman/channels/runtime/dispatch.rs
+--- a/src/openhuman/channels/runtime/dispatch.rs
++++ b/src/openhuman/channels/runtime/dispatch.rs
+@@ -876,3 +876,31 @@
+-    let mut history = vec![ChatMessage::system(ctx.system_prompt.as_str())];
++    let mut system_prompt = ctx.system_prompt.as_str().to_owned();
++    if msg.channel == "matrix"
++        && std::env::var("AGENTTEAMS_WORKSPACE_PROMPT").as_deref() == Ok("true")
++    {
++        let runtime = std::env::var_os("TEAMHARNESS_RUNTIME_CONFIG");
++        let prompt = match runtime {
++            Some(runtime) => {
++                let mut command = tokio::process::Command::new("python3");
++                command
++                    .arg("/opt/agentteams/scripts/lib/agentteams_workspace_prompt.py")
++                    .arg(runtime)
++                    .kill_on_drop(true);
++                match tokio::time::timeout(std::time::Duration::from_secs(12), command.output()).await {
++                    Ok(Ok(output)) if output.status.success() => String::from_utf8(output.stdout).ok(),
++                    _ => None,
++                }
++            }
++            None => None,
++        };
++        let Some(prompt) = prompt else {
++            tracing::warn!("Workspace prompt unavailable; skipping Matrix inference");
++            return;
++        };
++        if !prompt.is_empty() {
++            system_prompt.push_str("\n\n");
++            system_prompt.push_str(&prompt);
++        }
++    }
++    let mut history = vec![ChatMessage::system(&system_prompt)];
+     history.append(&mut prior_turns);
+     history.push(ChatMessage::user(&enriched_message));

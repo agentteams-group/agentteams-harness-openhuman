@@ -150,11 +150,28 @@ def test_manager_reads_controller_native_config_with_role_record(tmp_path):
     start = source.index('OPENCLAW_JSON=')
     end = source.index('\nif [ -f "${OPENCLAW_JSON}" ]', start)
     result = subprocess.run(['bash', '-ec', source[start:end] + '\nprintf "%s" "$OPENCLAW_JSON"'],
-                            env={**os.environ, 'WORKSPACE': str(tmp_path), 'AGENTTEAMS_AGENT_ROLE': 'manager'},
+                            env={**os.environ, 'WORKSPACE': str(tmp_path), 'AGENTTEAMS_AGENT_ROLE': 'manager',
+                                 'AGENTTEAMS_LOG_LIB_DIR': str(Path(os.environ['AT_SOURCE']) / 'shared/lib')},
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stdout == str(native)
 
-def test_manager_refresh_reuses_the_startup_prompt_writer():
-    refresh = source.split('# Remote → Local:', 1)[1].split('else', 1)[0]
-    assert 'write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"' in refresh
+
+@pytest.mark.parametrize('workspace_prompt', ['false', 'true'])
+def test_manager_refresh_reuses_the_startup_prompt_writer(tmp_path, workspace_prompt):
+    native_workspace = tmp_path / 'workspace'
+    native_workspace.mkdir()
+    (tmp_path / 'skills').mkdir()
+    start = source.index('            if mc cp', source.index('# Remote → Local:'))
+    end = source.index('\n        else\n            sleep 300', start)
+    prefix = 'mc() { printf "%s\\n" "$2" >> "$WORKSPACE/pulled"; return 1; }\n'
+    prefix += 'write_member_prompt() { printf "current instructions\\n"; }\n'
+    result = subprocess.run(['bash', '-eu', '-c', prefix + source[start:end]],
+                            env={**os.environ, 'WORKSPACE': str(tmp_path),
+                                 'NATIVE_WORKSPACE': str(native_workspace),
+                                 'AGENTTEAMS_WORKSPACE_PROMPT': workspace_prompt,
+                                 'AGENTTEAMS_STORAGE_PREFIX': 'storage', 'WORKER_NAME': 'manager'},
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert (native_workspace / 'SOUL.md').read_text() == 'current instructions\n'
+    assert ('storage/agents/manager/AGENTS.md' in (tmp_path / 'pulled').read_text()) == (workspace_prompt == 'false')

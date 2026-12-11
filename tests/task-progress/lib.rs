@@ -4,9 +4,14 @@
 pub(crate) mod progress;
 #[allow(unused_imports)]
 pub(crate) use openhuman::channels::task_protocol;
+pub(crate) use openhuman::channels::task_recovery;
 mod openhuman {
     pub mod channels {
         pub mod task_recovery {
+            pub(crate) fn quiet_leader_intake() -> bool {
+                false
+            }
+
             pub(crate) fn progress_run_id() -> Option<String> {
                 None
             }

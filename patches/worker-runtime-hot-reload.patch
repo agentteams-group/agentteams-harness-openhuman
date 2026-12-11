@@ -1,0 +1,192 @@
+diff --git a/src/openhuman/agent/harness/engine/tool_source.rs b/src/openhuman/agent/harness/engine/tool_source.rs
+index 57181ab..f8a6853 100644
+--- a/src/openhuman/agent/harness/engine/tool_source.rs
++++ b/src/openhuman/agent/harness/engine/tool_source.rs
+@@ -142,6 +142,12 @@ impl ToolSource for RegistryToolSource<'_> {
+         let tool_opt: Option<&dyn Tool> = self
+             .registry
+             .iter()
++            .filter(|tool| {
++                // Managed Matrix turns supply a native MCP registry tied to their config.
++                // Keep the original tool priority for every other synthesized tool.
++                !matches!(tool.name(), "mcp_list_servers" | "mcp_list_tools" | "mcp_call_tool")
++                    || !self.extra.iter().any(|extra| extra.name() == tool.name())
++            })
+             .chain(self.extra.iter())
+             .find(|t| t.name() == call.name && self.is_visible(t.name()))
+             .map(|b| b.as_ref());
+diff --git a/src/openhuman/channels/runtime/dispatch.rs b/src/openhuman/channels/runtime/dispatch.rs
+index f5af3b8..76f1140 100644
+--- a/src/openhuman/channels/runtime/dispatch.rs
++++ b/src/openhuman/channels/runtime/dispatch.rs
+@@ -806,8 +806,38 @@ pub(crate) async fn process_channel_message(
+             .unwrap_or_else(|e| e.into_inner())
+             .insert(history_key.clone(), run.restore());
+     }
+-    let route = get_route_selection(ctx.as_ref(), &history_key);
+-    let active_provider = match get_or_create_provider(ctx.as_ref(), &route.provider).await {
++    let mut route = get_route_selection(ctx.as_ref(), &history_key);
++    let mut live_skills = String::new();
++    let mut live_tools = Vec::new();
++    #[cfg(feature = "channel-matrix")]
++    let mut live_provider = None;
++    #[cfg(not(feature = "channel-matrix"))]
++    let live_provider: Option<Arc<dyn provider::Provider>> = None;
++    #[cfg(feature = "channel-matrix")]
++    if msg.channel == "matrix" {
++        match super::hot_reload::TurnConfig::load().await {
++            Ok(Some(snapshot)) => match snapshot.native().await {
++                Ok((active_provider, tools)) => {
++                    if route.model.as_str() == ctx.model.as_str()
++                        && route.provider.as_str() == ctx.default_provider.as_str()
++                    {
++                        route.model = snapshot.model;
++                        live_provider = Some(active_provider);
++                    }
++                    live_skills = snapshot.skills;
++                    live_tools = tools;
++                }
++                Err(_) => tracing::warn!("Could not apply the OpenHuman Worker runtime projection"),
++            },
++            Ok(None) => {}
++            Err(_) => tracing::warn!("OpenHuman Worker runtime projection is unavailable"),
++        }
++    }
++    let selected = match live_provider {
++        Some(active_provider) => Ok(active_provider),
++        None => get_or_create_provider(ctx.as_ref(), &route.provider).await,
++    };
++    let active_provider = match selected {
+         Ok(provider) => provider,
+         Err(err) => {
+             crate::core::observability::report_error(
+@@ -874,6 +904,7 @@ pub(crate) async fn process_channel_message(
+         .unwrap_or_default();
+ 
+     let mut system_prompt = ctx.system_prompt.as_str().to_owned();
++    system_prompt.push_str(&live_skills);
+     if msg.channel == "matrix"
+         && std::env::var("AGENTTEAMS_WORKSPACE_PROMPT").as_deref() == Ok("true")
+     {
+@@ -1074,7 +1105,8 @@ pub(crate) async fn process_channel_message(
+     // Pick the active agent for this turn (always orchestrator) and
+     // synthesise its delegation tool surface. Fresh disk read of
+     // `Config::onboarding_completed` happens inside `resolve_target_agent`.
+-    let scoping = resolve_target_agent(&msg.channel).await;
++    let mut scoping = resolve_target_agent(&msg.channel).await;
++    scoping.extra_tools.append(&mut live_tools);
+ 
+     // A channel's explicitly-registered `tools_registry` tools are always visible
+     // to the model. The resolved agent's visible-tool scope is meant to filter the
+@@ -1084,7 +1116,7 @@ pub(crate) async fn process_channel_message(
+     // channel-specific tool) would be filtered out and surfaced to the model as
+     // "unknown tool". When the scope is `Wildcard` (`None`), no filter applies.
+     let visible_tool_names = scoping.visible_tool_names.map(|mut set| {
+-        for tool in ctx.tools_registry.iter() {
++        for tool in ctx.tools_registry.iter().chain(scoping.extra_tools.iter()) {
+             set.insert(tool.name().to_string());
+         }
+         set
+diff --git a/src/openhuman/channels/runtime/hot_reload.rs b/src/openhuman/channels/runtime/hot_reload.rs
+new file mode 100644
+index 0000000..c803f9d
+--- /dev/null
++++ b/src/openhuman/channels/runtime/hot_reload.rs
+@@ -0,0 +1,84 @@
++use std::sync::Arc;
++
++use serde::Deserialize;
++
++use crate::openhuman::config::{McpAuthConfig, McpServerConfig};
++use crate::openhuman::inference::local::profile::LocalProviderKind;
++use crate::openhuman::inference::provider::compatible::{AuthStyle, OpenAiCompatibleProvider};
++use crate::openhuman::inference::provider::Provider;
++use crate::openhuman::mcp_client::McpServerRegistry;
++use crate::openhuman::security::{live_policy, SecurityPolicy};
++use crate::openhuman::tools::{McpCallTool, McpListServersTool, McpListToolsTool, Tool};
++
++#[derive(Deserialize)]
++struct ServerAssignment {
++    #[serde(flatten)]
++    server: McpServerConfig,
++    #[serde(default, rename = "gatewayAuth")]
++    gateway_auth: bool,
++}
++
++#[derive(Deserialize)]
++pub(super) struct TurnConfig {
++    pub model: String,
++    endpoint: String,
++    #[serde(rename = "keyEnv")]
++    key_env: String,
++    servers: Vec<ServerAssignment>,
++    pub skills: String,
++}
++
++impl TurnConfig {
++    pub async fn load() -> anyhow::Result<Option<Self>> {
++        let Some(path) = std::env::var_os("AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW") else {
++            return Ok(None);
++        };
++        let data = tokio::fs::read(path).await?;
++        Ok(Some(serde_json::from_slice(&data)?))
++    }
++
++    pub async fn native(&self) -> anyhow::Result<(Arc<dyn Provider>, Vec<Box<dyn Tool>>)> {
++        let mut config = crate::openhuman::config::ops::load_config_with_timeout()
++            .await
++            .map_err(anyhow::Error::msg)?;
++        let key = std::env::var(&self.key_env)
++            .ok()
++            .filter(|key| !key.trim().is_empty())
++            .or_else(|| config.local_ai.api_key.clone())
++            .ok_or_else(|| anyhow::anyhow!("Worker gateway credential is unavailable"))?;
++        let provider = OpenAiCompatibleProvider::new_no_responses_fallback(
++            "local-openai",
++            &self.endpoint,
++            Some(&key),
++            AuthStyle::Bearer,
++        )
++        .with_temperature_unsupported_models(config.temperature_unsupported_models.clone())
++        .with_native_tool_calling(true)
++        .with_local_provider_kind(LocalProviderKind::LocalOpenai);
++        config.mcp_client.enabled = true;
++        config
++            .mcp_client
++            .servers
++            .extend(self.servers.iter().map(|assignment| {
++                let mut server = assignment.server.clone();
++                if assignment.gateway_auth {
++                    server.auth = McpAuthConfig::BearerToken { token: key.clone() };
++                }
++                server
++            }));
++        let registry = Arc::new(McpServerRegistry::from_config(&config));
++        let security = live_policy::current().unwrap_or_else(|| {
++            Arc::new(SecurityPolicy::from_config(
++                &config.autonomy,
++                &config.workspace_dir,
++                &config.action_dir,
++            ))
++        });
++        let tools: Vec<Box<dyn Tool>> = vec![
++            Box::new(McpListServersTool::new(Arc::clone(&registry))),
++            Box::new(McpListToolsTool::new(Arc::clone(&registry))),
++            Box::new(McpCallTool::new(registry, security)),
++        ];
++        Ok((Arc::new(provider), tools))
++    }
++}
+diff --git a/src/openhuman/channels/runtime/mod.rs b/src/openhuman/channels/runtime/mod.rs
+index 346da3b..da8910b 100644
+--- a/src/openhuman/channels/runtime/mod.rs
++++ b/src/openhuman/channels/runtime/mod.rs
+@@ -1,6 +1,8 @@
+ //! Channel runtime entry points.
+ 
+ mod dispatch;
++#[cfg(feature = "channel-matrix")]
++mod hot_reload;
+ mod startup;
+ mod supervision;
+ 

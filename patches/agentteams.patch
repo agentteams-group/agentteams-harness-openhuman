@@ -1139,7 +1139,7 @@ new file mode 100644
 index 0000000..bd28722
 --- /dev/null
 +++ b/src/openhuman/channels/matrix_direct.rs
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,221 @@
 +//! Run-scoped controls for verified human/agent Matrix direct conversations.
 +#[cfg(test)]
 +#[path = "matrix_direct_tests.rs"]
@@ -1232,6 +1232,11 @@ index 0000000..bd28722
 +        crate::openhuman::channels::task_recovery::commit_steer(event, history, run.group.enabled()).await?;
 +        run.group.delivered(event).await;
 +        run.delivered.lock().unwrap().push(text.to_owned());
++        crate::openhuman::channels::task_progress::continue_after(
++            event,
++            &run.inputs.join("\n"),
++            text.split_once("\n\n").map_or(text, |(_, body)| body),
++        );
 +    }
 +    Ok(())
 +}
@@ -1249,9 +1254,10 @@ index 0000000..bd28722
 +        if !self.seen.lock().unwrap().insert(event.to_owned()) {
 +            return true;
 +        }
++        crate::openhuman::channels::prompt_origin::revoke(&self.id);
 +        self.queue
 +            .push(QueuedMessage {
-+                text: text.to_owned(),
++                text: group_controls::supplement_text(event, text),
 +                mode: QueueMode::Steer,
 +                client_id: event.to_owned(),
 +                thread_id: self.room.room_id().to_string(),
@@ -1447,7 +1453,7 @@ index 0000000..cbe3ce1
 +            .iter()
 +            .map(|message| message.text.as_str())
 +            .collect::<Vec<_>>(),
-+        ["first supplement", "second supplement"]
++        [super::group_controls::supplement_text("$one", "first supplement").as_str(), super::group_controls::supplement_text("$two", "second supplement").as_str()]
 +    );
 +    original.cancel.cancel();
 +    assert!(
@@ -1777,29 +1783,34 @@ index 1e343d5..d126994 100644
  
          let target_room: OwnedRoomId = target_room_id.parse()?;
          let my_user_id: OwnedUserId = match self.get_my_user_id().await {
-@@ -525,9 +716,49 @@ impl Channel for MatrixChannel {
+@@ -525,9 +716,55 @@ impl Channel for MatrixChannel {
          };
          let client = self.matrix_client().await?;
  
-+        if Self::agentteams_manager() {
++        let managed = crate::openhuman::channels::task_recovery::enabled();
++        if Self::agentteams_manager() || managed {
 +            let own_user_id = my_user_id.clone();
++            let allowed_users = self.allowed_users.clone();
 +            client.add_event_handler(move |event: StrippedRoomMemberEvent, room: Room| {
 +                let own_user_id = own_user_id.clone();
++                let allowed_users = allowed_users.clone();
 +                async move {
 +                    if event.state_key == own_user_id
 +                        && event.content.membership == MembershipState::Invite
 +                        && MatrixChannel::agentteams_sender_allowed(
-+                            &[],
++                            &allowed_users,
 +                            event.sender.as_str(),
 +                            false,
 +                        )
 +                    {
 +                        if let Err(error) = room.join().await {
-+                            tracing::warn!("Manager Matrix room join failed: {error}");
++                            tracing::warn!("AgentTeams Matrix room join failed: {error}");
 +                        }
 +                    }
 +                }
 +            });
++        }
++        if Self::agentteams_manager() {
 +            client.join_room_by_id(&target_room).await?;
 +        }
 +        self.ensure_room_supported(&target_room_id).await?;
@@ -1807,9 +1818,8 @@ index 1e343d5..d126994 100644
          self.log_e2ee_diagnostics(&client).await;
  
 -        let _ = client.sync_once(SyncSettings::new()).await;
-+        let first_sync = client.sync_once(SyncSettings::new()).await;
 +        if Self::agentteams_manager() {
-+            first_sync?;
++            client.sync_once(SyncSettings::new()).await?;
 +            if std::env::var_os("AGENTTEAMS_CONTROLLER_URL").is_some() {
 +                if let Ok(name) = std::env::var("AGENTTEAMS_WORKER_CR_NAME") {
 +                    match tokio::process::Command::new("agt")
@@ -1824,11 +1834,13 @@ index 1e343d5..d126994 100644
 +                    }
 +                }
 +            }
++        } else if !managed {
++            let _ = client.sync_once(SyncSettings::new()).await;
 +        }
  
          tracing::info!(
              "Matrix channel listening on room {} (configured as {})...",
-@@ -540,39 +771,140 @@ impl Channel for MatrixChannel {
+@@ -540,39 +777,139 @@ impl Channel for MatrixChannel {
              std::collections::HashSet::new(),
          )));
  
@@ -1847,7 +1859,6 @@ index 1e343d5..d126994 100644
 -        client.add_event_handler(move |event: OriginalSyncRoomMessageEvent, room: Room| {
 +        let channel_for_handler = self.clone();
 +
-+        let managed = crate::openhuman::channels::task_recovery::enabled();
 +        let worker_client = client.clone();
 +        let handle = move |event: OriginalSyncRoomMessageEvent,
 +                           room: Room,
@@ -3022,7 +3033,7 @@ new file mode 100644
 index 0000000..6ebd727
 --- /dev/null
 +++ b/tests/agentteams_direct_control.rs
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,81 @@
 +#![cfg(unix)]
 +use openhuman_core::openhuman::{
 +    agent::host_runtime::NativeRuntime,
@@ -3094,16 +3105,13 @@ index 0000000..6ebd727
 +            }
 +            false
 +        };
-+        for _ in 0..100 {
-+            if stopped() {
-+                break;
++        tokio::time::timeout(Duration::from_secs(1), async {
++            while !stopped() {
++                tokio::time::sleep(Duration::from_millis(10)).await;
 +            }
-+            tokio::time::sleep(Duration::from_millis(10)).await;
-+        }
-+        assert!(
-+            stopped(),
-+            "tool process {pid} remained alive after cancellation"
-+        );
++        })
++        .await
++        .unwrap_or_else(|_| panic!("tool process {pid} remained alive after cancellation"));
 +    }
 +    assert!(!marker.exists());
 +}
