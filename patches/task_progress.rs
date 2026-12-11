@@ -1,11 +1,11 @@
 //! Native Matrix display only. No run blocks are appended to model history.
 use crate::openhuman::approval::matrix::Context;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     future::Future,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        Arc,
     },
 };
 
@@ -15,11 +15,13 @@ struct Display {
     run_id: String,
     published: AtomicBool,
     phase_complete: AtomicBool,
+    supplement: Mutex<Option<String>>,
 }
 pub(crate) struct Call {
     display: Arc<Display>,
     event: String,
     block: Value,
+    segment: Option<String>,
 }
 
 fn safe(value: &Value) -> Value {
@@ -106,10 +108,22 @@ fn now() -> u128 {
         .as_millis()
 }
 impl Display {
-    async fn send(&self, block: Value, previous: Option<&str>) -> anyhow::Result<String> {
-        let content = json!({"msgtype":"m.notice", "body":block["tool_name"].as_str().unwrap_or("执行过程"),
+    async fn send(
+        &self,
+        block: Value,
+        previous: Option<&str>,
+        segment: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let mut content = json!({"msgtype":"m.notice", "body":block["text"].as_str().or_else(|| block["tool_name"].as_str()).unwrap_or("执行过程"),
             "org.agentteams.progress_only":true, "m.mentions":{"user_ids":[]},
             "org.agentteams.run":{"version":"1", "run_id":self.run_id, "blocks":[block]}});
+        if let Some(event_id) = segment {
+            content["org.agentteams.run"]["supplement_event_id"] = json!(event_id);
+            if block["type"] == "text" {
+                content["org.agentteams.run"]["supplement_ack"] = json!(true);
+                content["m.relates_to"] = json!({"m.in_reply_to":{"event_id":event_id}});
+            }
+        }
         let content = if let Some(event) = previous {
             json!({
             "msgtype":"m.notice", "body":"执行过程", "org.agentteams.progress_only":true,
@@ -126,11 +140,13 @@ impl Display {
         Ok(event)
     }
     async fn end(&self, kind: &str) {
+        let segment = self.supplement.lock().unwrap().clone();
         if self.published.load(Ordering::Acquire) {
             if let Err(error) = self
                 .send(
                     json!({"type":"error","kind":kind,"title":if kind == "quiet" { "已处理" } else { "执行已中断" }}),
                     None,
+                    segment.as_deref(),
                 )
                 .await
             {
@@ -169,6 +185,7 @@ pub(crate) async fn scope<F: Future>(run_id: String, future: F) -> F::Output {
         run_id,
         published: AtomicBool::new(false),
         phase_complete: AtomicBool::new(false),
+        supplement: Mutex::new(None),
     });
     let mut closing = CloseOnDrop {
         display: display.clone(),
@@ -181,13 +198,64 @@ pub(crate) async fn scope<F: Future>(run_id: String, future: F) -> F::Output {
     closing.finished = true;
     result
 }
+pub(crate) fn continue_after(event: &str, original: &str, supplement: &str) {
+    let Ok(display) = DISPLAY.try_with(Arc::clone) else {
+        return;
+    };
+    let event = event.to_owned();
+    *display.supplement.lock().unwrap() = Some(event.clone());
+    let data = json!({"original_request": original.chars().take(1800).collect::<String>(),
+                     "latest_user_message": supplement.chars().take(1800).collect::<String>(),
+                     "tool_progress": "the original tool segment is retained"})
+    .to_string();
+    tokio::spawn(async move {
+        if let Err(error) = send_feedback(display, &event, &data).await {
+            tracing::warn!(%error, "Matrix supplement feedback was unavailable");
+        }
+    });
+}
+
+async fn send_feedback(display: Arc<Display>, event: &str, data: &str) -> anyhow::Result<()> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("/opt/agentteams/harness-health")
+        .arg("--supplement-feedback")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().expect("piped feedback input");
+    input.write_all(data.as_bytes()).await?;
+    drop(input);
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(9), child.wait_with_output()).await??;
+    if result.status.success() {
+        let output: Value = serde_json::from_slice(&result.stdout)?;
+        if output["text"].as_str().is_some_and(|text| !text.is_empty()) {
+            display
+                .send(
+                    json!({"type":"text", "text":safe(&output["text"])}),
+                    None,
+                    Some(event),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
 pub(crate) fn run_id() -> Option<String> {
     DISPLAY.try_with(|display| display.run_id.clone()).ok()
 }
 pub(crate) fn phase_completed() {
     let _ = DISPLAY.try_with(|display| display.phase_complete.store(true, Ordering::Release));
 }
-pub(crate) fn reply_content(text: &str, transaction: &str, run_id: &str, source: Option<&str>) -> Value {
+pub(crate) fn reply_content(
+    text: &str,
+    transaction: &str,
+    run_id: &str,
+    source: Option<&str>,
+) -> Value {
     let mut content = json!({"msgtype":"m.text", "body":text,
         "org.agentteams.reply_txn":transaction, "org.agentteams.progress_only":true,
         "org.agentteams.run_id":run_id, "m.mentions":{"user_ids":[]}});
@@ -204,6 +272,7 @@ pub(crate) async fn thinking(text: Option<&str>) {
         return;
     };
     if let Ok(display) = DISPLAY.try_with(Arc::clone) {
+        let segment = display.supplement.lock().unwrap().clone();
         let text = safe(&json!(text))
             .as_str()
             .unwrap_or_default()
@@ -211,7 +280,11 @@ pub(crate) async fn thinking(text: Option<&str>) {
             .take(4096)
             .collect::<String>();
         if let Err(error) = display
-            .send(json!({"type":"thinking","content":text}), None)
+            .send(
+                json!({"type":"thinking","content":text}),
+                None,
+                segment.as_deref(),
+            )
             .await
         {
             tracing::warn!(%error, "Matrix native reasoning delivery failed");
@@ -225,11 +298,13 @@ pub(crate) async fn start(id: &str, name: &str, arguments: &Value) -> Option<Cal
     let display = DISPLAY.try_with(Arc::clone).ok()?;
     let block = json!({"type":"tool_call","tool_call_id":id,"tool_name":name,
         "arguments":bounded(arguments),"status":"running","started_at":now()});
-    match display.send(block.clone(), None).await {
+    let segment = display.supplement.lock().unwrap().clone();
+    match display.send(block.clone(), None, segment.as_deref()).await {
         Ok(event) => Some(Call {
             display,
             event,
             block,
+            segment,
         }),
         Err(error) => {
             tracing::warn!(%error, "Matrix native tool start delivery failed");
@@ -242,7 +317,11 @@ pub(crate) async fn finish(call: Option<Call>, result: &str, success: bool) {
         call.block["status"] = json!(if success { "succeeded" } else { "failed" });
         call.block["result"] = bounded(&json!(result));
         call.block["finished_at"] = json!(now());
-        if let Err(error) = call.display.send(call.block, Some(&call.event)).await {
+        if let Err(error) = call
+            .display
+            .send(call.block, Some(&call.event), call.segment.as_deref())
+            .await
+        {
             tracing::warn!(%error, "Matrix native tool result delivery failed");
         }
     }
@@ -320,6 +399,7 @@ mod tests {
             run_id: "own-run".into(),
             published: AtomicBool::new(false),
             phase_complete: AtomicBool::new(false),
+            supplement: Mutex::new(None),
         });
         DISPLAY
             .scope(display.clone(), async {
@@ -330,6 +410,7 @@ mod tests {
                     &json!({"path":"index.html","api_key":"sensitive-value"}),
                 )
                 .await;
+                *display.supplement.lock().unwrap() = Some("$supplement".into());
                 let second = start("two", "read", &json!({"path":"missing.html"})).await;
                 finish(second, "not found", false).await;
                 finish(first, "<html>ok</html>", true).await;
@@ -343,6 +424,8 @@ mod tests {
         assert_eq!(block(0)["content"], "独立检查页面。");
         assert_eq!(block(3)["tool_call_id"], "two");
         assert_eq!(block(3)["status"], "failed");
+        assert_eq!(content(3)["org.agentteams.run"]["supplement_event_id"], "$supplement");
+        assert!(content(4)["org.agentteams.run"].get("supplement_event_id").is_none());
         assert_eq!(block(4)["tool_call_id"], "one");
         assert_eq!(block(4)["status"], "succeeded");
         assert_eq!(block(4)["arguments"]["api_key"], "[REDACTED]");
