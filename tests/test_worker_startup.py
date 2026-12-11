@@ -138,3 +138,40 @@ def test_generated_native_turn_budget_leaves_work_time_after_human_approval(tmp_
     config = tomllib.loads((tmp_path / 'config.toml').read_text())
     assert config['channels_config']['message_timeout_secs'] >= 300 + 600
     assert config['channels_config']['matrix']['room_id'] == '!room:test'
+
+
+def test_manager_reads_controller_native_config_with_role_record(tmp_path):
+    native = tmp_path / 'openclaw.json'
+    native.write_text(json.dumps({'channels': {'matrix': {'userId': '@manager:test'}}}))
+    (tmp_path / 'runtime').mkdir()
+    (tmp_path / 'runtime/runtime.yaml').write_text(yaml.safe_dump({
+        'kind': 'MemberRuntimeConfig', 'member': {'runtimeName': 'manager', 'role': 'manager'},
+    }))
+    start = source.index('OPENCLAW_JSON=')
+    end = source.index('\nif [ -f "${OPENCLAW_JSON}" ]', start)
+    result = subprocess.run(['bash', '-ec', source[start:end] + '\nprintf "%s" "$OPENCLAW_JSON"'],
+                            env={**os.environ, 'WORKSPACE': str(tmp_path), 'AGENTTEAMS_AGENT_ROLE': 'manager',
+                                 'AGENTTEAMS_LOG_LIB_DIR': str(Path(os.environ['AT_SOURCE']) / 'shared/lib')},
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == str(native)
+
+
+@pytest.mark.parametrize('workspace_prompt', ['false', 'true'])
+def test_manager_refresh_reuses_the_startup_prompt_writer(tmp_path, workspace_prompt):
+    native_workspace = tmp_path / 'workspace'
+    native_workspace.mkdir()
+    (tmp_path / 'skills').mkdir()
+    start = source.index('            if mc cp', source.index('# Remote → Local:'))
+    end = source.index('\n        else\n            sleep 300', start)
+    prefix = 'mc() { printf "%s\\n" "$2" >> "$WORKSPACE/pulled"; return 1; }\n'
+    prefix += 'write_member_prompt() { printf "current instructions\\n"; }\n'
+    result = subprocess.run(['bash', '-eu', '-c', prefix + source[start:end]],
+                            env={**os.environ, 'WORKSPACE': str(tmp_path),
+                                 'NATIVE_WORKSPACE': str(native_workspace),
+                                 'AGENTTEAMS_WORKSPACE_PROMPT': workspace_prompt,
+                                 'AGENTTEAMS_STORAGE_PREFIX': 'storage', 'WORKER_NAME': 'manager'},
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert (native_workspace / 'SOUL.md').read_text() == 'current instructions\n'
+    assert ('storage/agents/manager/AGENTS.md' in (tmp_path / 'pulled').read_text()) == (workspace_prompt == 'false')

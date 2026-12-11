@@ -147,12 +147,12 @@ log "Worker config pulled successfully"
 # ============================================================
 # Step 3: Generate config.toml from your standard Worker configuration
 # ============================================================
-# The standard runtime record takes precedence over compatibility/native data.
-# Older Controllers without this record retain the external compatibility path.
+# A Manager uses the Controller-projected Matrix transport when present.
+# Workers and YAML-only installations project their native input from the runtime record.
 log "Generating OpenHuman config.toml..."
 
 OPENCLAW_JSON="${WORKSPACE}/openclaw.json"
-if [ -f "${WORKSPACE}/runtime/runtime.yaml" ]; then
+if [ -f "${WORKSPACE}/runtime/runtime.yaml" ] && { [ "${AGENTTEAMS_AGENT_ROLE:-}" != manager ] || [ ! -f "${OPENCLAW_JSON}" ]; }; then
     python3 "${AGENTTEAMS_LOG_LIB_DIR:-/opt/agentteams/scripts/lib}/worker_runtime_config.py" \
         --harness openhuman --worker-home "${WORKSPACE}"
     OPENCLAW_JSON="${WORKSPACE}/runtime/compat-config.json"
@@ -457,12 +457,10 @@ log "Local->Remote sync started (PID: ${SYNC_LOCAL_PID})"
             if mc cp "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/openclaw.json" "${WORKSPACE}/openclaw.json.next" 2>/dev/null; then
                 mv "${WORKSPACE}/openclaw.json.next" "${WORKSPACE}/openclaw.json"
             fi
-            if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" = true ]; then
-                write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
-            else
+            if [ "${AGENTTEAMS_WORKSPACE_PROMPT}" != true ]; then
                 mc cp "${AGENTTEAMS_STORAGE_PREFIX}/agents/${WORKER_NAME}/AGENTS.md" "${WORKSPACE}/AGENTS.md" 2>/dev/null || true
-                write_manager_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
             fi
+            write_member_prompt > "${NATIVE_WORKSPACE}/SOUL.md"
             cp -a "${WORKSPACE}/skills/." "${NATIVE_WORKSPACE}/skills/"
         else
             sleep 300
