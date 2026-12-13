@@ -108,7 +108,9 @@ COPY patches/prompt_origin.rs /build/openhuman-src/src/openhuman/channels/prompt
 COPY patches/prompt-shell.patch /tmp/prompt-shell.patch
 RUN git -C /build/openhuman-src apply /tmp/prompt-shell.patch
 COPY patches/worker-runtime-hot-reload.patch /tmp/worker-runtime-hot-reload.patch
+COPY patches/matrix-media.patch /tmp/matrix-media.patch
 RUN git -C /build/openhuman-src apply /tmp/worker-runtime-hot-reload.patch
+RUN git -C /build/openhuman-src apply /tmp/matrix-media.patch
 
 WORKDIR /build/openhuman-src
 

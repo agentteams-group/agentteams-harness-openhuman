@@ -14,6 +14,78 @@ pub(super) fn supplement_text(event: &str, body: &str) -> String {
         Address the original request and all applicable supplements in one final response.\n\n{body}")
 }
 
+pub(crate) async fn media_body(
+    client: &matrix_sdk::Client, id: &str, body: &str, mxc: &str, name: &str,
+) -> anyhow::Result<String> {
+    let root = std::env::var_os("OPENHUMAN_ACTION_DIR").ok_or_else(|| anyhow::anyhow!("missing workspace"))?;
+    let path = cache_media(client, root.as_ref(), id, mxc, name).await?;
+    Ok(format!("{body}\nMatrix attachment: {}", path.display()))
+}
+
+async fn cache_media(
+    client: &matrix_sdk::Client, root: &std::path::Path, id: &str, mxc: &str, name: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+
+    let uri: &matrix_sdk::ruma::MxcUri = mxc.into();
+    let (server, media) = uri.parts()?;
+    let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str())
+        .filter(|s| s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or("bin");
+    let key = Sha256::digest(json!([id, mxc]).to_string());
+    let path = root.join(format!("matrix-{key:x}.{ext}"));
+    if tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| m.is_file()) {
+        return Ok(path);
+    }
+    let mut url = client.homeserver();
+    url.path_segments_mut().map_err(|_| anyhow::anyhow!("invalid homeserver"))?.pop_if_empty()
+        .extend(["_matrix", "client", "v1", "media", "download", server.as_str(), media]);
+    let token = client.access_token().ok_or_else(|| anyhow::anyhow!("no Matrix session"))?;
+    let mut response = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15)).build()?.get(url).bearer_auth(token).send().await?;
+    anyhow::ensure!(response.status().is_success(), "Matrix media download failed");
+    let tmp = tempfile::NamedTempFile::new_in(root)?;
+    let mut file = tokio::fs::File::from_std(tmp.reopen()?);
+    let mut remaining = 25 * 1024 * 1024;
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(chunk.len() <= remaining, "Matrix attachment too large");
+        remaining -= chunk.len();
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    tmp.persist(&path)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn media_download_uses_the_session_and_reuses_the_file_on_replay() {
+    use matrix_sdk::{authentication::matrix::MatrixSession, Client, SessionMeta, SessionTokens};
+    use wiremock::{matchers::{header, path}, Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(path("/_matrix/client/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"versions":["v1.13"]})))
+        .mount(&server).await;
+    Mock::given(path("/_matrix/client/v1/media/download/test/id"))
+        .and(header("authorization", "Bearer fixture"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"image")).expect(1).mount(&server).await;
+    let client = Client::builder().homeserver_url(server.uri()).build().await.unwrap();
+    client.restore_session(MatrixSession {
+        meta: SessionMeta { user_id: "@worker:test".try_into().unwrap(), device_id: "TEST".into() },
+        tokens: SessionTokens { access_token: "fixture".into(), refresh_token: None },
+    }).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let file = cache_media(&client, root.path(), "$event", "mxc://test/id", "../../input.jpg").await.unwrap();
+        assert_eq!(file.parent().unwrap(), root.path());
+        assert_eq!(file.extension().unwrap(), "jpg");
+        assert_eq!(std::fs::read(file).unwrap(), b"image");
+    }
+    assert!(cache_media(&client, root.path(), "$event", "mxc://test/missing", "a.txt").await.is_err());
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
 #[derive(Default)]
 pub(crate) struct GroupControls {
     pub enabled: AtomicBool,
@@ -34,7 +106,7 @@ impl GroupControls {
             .as_ref()
             .and_then(|execution| execution.group_task_identity());
         let start = json!({"action":"matrix.group.start","room_id":run.room.room_id().as_str(),
-            "sender":run.sender,"message_run":message_run,"task":task});
+            "sender":run.sender,"message_run":message_run,"task":task,"steer_media":true});
         let run = run.clone();
         *self.watcher.lock().unwrap() = Some(tokio::spawn(async move {
             loop {
@@ -112,6 +184,22 @@ impl GroupControls {
             let body = control["body"]
                 .as_str()
                 .ok_or("missing group control body")?;
+            let attachment;
+            let body = if let Some(mxc) = control["mxc_url"].as_str() {
+                let name = control["filename"].as_str().unwrap_or(body);
+                let client = run.room.client();
+                let result = tokio::select! {
+                    _ = self.closing.cancelled() => None,
+                    result = media_body(&client, id, body, mxc, name) => result.ok(),
+                };
+                let Some(text) = result else {
+                    return self.settle(control, "rejected", "run_ending").await;
+                };
+                attachment = text;
+                &attachment
+            } else {
+                body
+            };
             self.pending
                 .lock()
                 .unwrap()

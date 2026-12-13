@@ -85,8 +85,11 @@ fn classify(
         && c["body"]
             .as_str()
             .is_some_and(MatrixChannel::has_non_empty_body);
+    let media = matches!(c["msgtype"].as_str(), Some("m.image" | "m.file"))
+        && c["url"].as_str().is_some_and(|url| <&matrix_sdk::ruma::MxcUri>::from(url).is_valid())
+        && raw["unsigned"]["redacted_because"].is_null();
     let allowed = sender != account.as_str()
-        && text
+        && (text || media)
         && c["org.agentteams.progress_only"] != true
         && MatrixChannel::agentteams_sender_allowed(&channel.allowed_users, sender, room == target);
     let mentioned = c["m.mentions"]["user_ids"]
@@ -274,6 +277,27 @@ mod tests {
         let raw = json!({"type":"com.agentteams.group_control","event_id":"$supplement",
             "sender":"@human:test","content":{"action":"steer"},"unsigned":{"age":5}});
         assert!(classify(&channel, &room, &account, &room, &raw).unwrap().is_none());
+    }
+
+    #[test]
+    fn media_obeys_sender_and_room_policy() {
+        let channel = MatrixChannel::new("http://localhost".into(), "test-token".into(),
+            "!dm:test".into(), vec!["@human:test".into()]);
+        let room: OwnedRoomId = "!dm:test".try_into().unwrap();
+        let group: OwnedRoomId = "!group:test".try_into().unwrap();
+        let account: OwnedUserId = "@worker:test".try_into().unwrap();
+        for kind in ["m.image", "m.file"] {
+            let mut raw = json!({"type":"m.room.message","event_id":"$media","sender":"@human:test",
+                "content":{"msgtype":kind,"body":"caption","url":"mxc://test/id"}});
+            let intent = |r: &OwnedRoomId, event: &Value| classify(&channel, &room, &account, r, event).unwrap().unwrap()["intent"].clone();
+            assert_eq!(intent(&room, &raw), "message");
+            assert!(intent(&group, &raw).is_null());
+            raw["content"]["url"] = json!("https://example.com/id");
+            assert!(intent(&room, &raw).is_null());
+            raw["content"]["url"] = json!("mxc://test/id");
+            raw["sender"] = json!("@worker:test");
+            assert!(intent(&room, &raw).is_null());
+        }
     }
 
     #[tokio::test]

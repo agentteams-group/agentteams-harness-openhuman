@@ -1,5 +1,6 @@
 //! Native Matrix display only. No run blocks are appended to model history.
 use crate::openhuman::approval::matrix::Context;
+use crate::openhuman::inference::provider::ProviderDelta;
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -16,6 +17,7 @@ struct Display {
     published: AtomicBool,
     phase_complete: AtomicBool,
     supplement: Mutex<Option<String>>,
+    preview: Mutex<Option<(String, String)>>,
 }
 pub(crate) struct Call {
     display: Arc<Display>,
@@ -186,6 +188,7 @@ pub(crate) async fn scope<F: Future>(run_id: String, future: F) -> F::Output {
         published: AtomicBool::new(false),
         phase_complete: AtomicBool::new(false),
         supplement: Mutex::new(None),
+        preview: Mutex::new(None),
     });
     let mut closing = CloseOnDrop {
         display: display.clone(),
@@ -264,29 +267,57 @@ pub(crate) fn reply_content(
     }
     content
 }
+pub(crate) fn reasoning_stream() -> Option<(
+    tokio::sync::mpsc::Sender<ProviderDelta>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let display = DISPLAY.try_with(Arc::clone).ok()?;
+    if super::task_protocol::suppress_progress() {
+        return None;
+    }
+    let segment = display.supplement.lock().unwrap().clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let handle = tokio::spawn(async move {
+        let mut text = String::new();
+        let mut event = None;
+        let mut last = None;
+        while let Some(chunk) = rx.recv().await {
+            let ProviderDelta::ThinkingDelta { delta } = chunk else { continue };
+            if text.len() >= 16384 || delta.is_empty() {
+                continue;
+            }
+            text.extend(delta.chars().take(4096));
+            if last.is_some_and(|t: std::time::Instant| t.elapsed().as_secs() < 2) {
+                continue;
+            }
+            last = Some(std::time::Instant::now());
+            let block = json!({"type":"thinking","content":thinking_text(&text),"isStreaming":true});
+            if let Ok(id) = display.send(block, event.as_deref(), segment.as_deref()).await {
+                event.get_or_insert(id);
+            }
+        }
+        *display.preview.lock().unwrap() = event.map(|id| (id, text));
+    });
+    Some((tx, handle))
+}
+
+fn thinking_text(text: &str) -> String {
+    safe(&json!(text)).as_str().unwrap_or_default().chars().take(4096).collect()
+}
+
 pub(crate) async fn thinking(text: Option<&str>) {
     if super::task_protocol::suppress_progress() {
         return;
     }
-    let Some(text) = text.filter(|text| !text.is_empty()) else {
-        return;
-    };
     if let Ok(display) = DISPLAY.try_with(Arc::clone) {
         let segment = display.supplement.lock().unwrap().clone();
-        let text = safe(&json!(text))
-            .as_str()
-            .unwrap_or_default()
-            .chars()
-            .take(4096)
-            .collect::<String>();
-        if let Err(error) = display
-            .send(
-                json!({"type":"thinking","content":text}),
-                None,
-                segment.as_deref(),
-            )
-            .await
-        {
+        let preview = display.preview.lock().unwrap().take();
+        let Some(text) = text.filter(|s| !s.is_empty()).or_else(|| preview.as_ref().map(|p| p.1.as_str())) else {
+            return;
+        };
+        let block = json!({"type":"thinking","content":thinking_text(text),"isStreaming":false});
+        let previous = preview.as_ref().map(|p| p.0.as_str());
+        if let Err(error) = display.send(block, previous, segment.as_deref()).await {
             tracing::warn!(%error, "Matrix native reasoning delivery failed");
         }
     }
@@ -355,6 +386,25 @@ mod tests {
         })).await;
         assert_eq!(channel.sent.lock().unwrap().len(), 1);
     }
+    #[tokio::test]
+    async fn matrix_reasoning_previews_once_then_replaces_the_same_event() {
+        let channel = Arc::new(Matrix::default());
+        let context = Arc::new(Context { channel: channel.clone(), room: "!own".into(), sender: "@human".into() });
+        crate::openhuman::approval::matrix::CONTEXT.scope(context, scope("test-run".into(), async {
+            let (tx, handle) = reasoning_stream().unwrap();
+            for word in ["one", "two"] {
+                tx.send(ProviderDelta::ThinkingDelta { delta: word.into() }).await.unwrap();
+            }
+            drop(tx);
+            handle.await.unwrap();
+            assert_eq!(channel.sent.lock().unwrap().len(), 1);
+            thinking(Some("complete")).await;
+        })).await;
+        let rows = channel.sent.lock().unwrap();
+        assert_eq!(rows[0]["org.agentteams.run"]["blocks"][0]["isStreaming"], true);
+        assert_eq!(rows[1]["m.relates_to"]["event_id"], "$1");
+        assert_eq!(rows[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]["content"], "complete");
+    }
     #[derive(Default)]
     struct Matrix {
         sent: Mutex<Vec<Value>>,
@@ -400,6 +450,7 @@ mod tests {
             published: AtomicBool::new(false),
             phase_complete: AtomicBool::new(false),
             supplement: Mutex::new(None),
+            preview: Mutex::new(None),
         });
         DISPLAY
             .scope(display.clone(), async {

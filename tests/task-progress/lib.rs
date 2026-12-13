@@ -6,6 +6,14 @@ pub(crate) mod progress;
 pub(crate) use openhuman::channels::task_protocol;
 pub(crate) use openhuman::channels::task_recovery;
 mod openhuman {
+    pub mod inference {
+        pub mod provider {
+            pub enum ProviderDelta {
+                ThinkingDelta { delta: String },
+                TextDelta { delta: String },
+            }
+        }
+    }
     pub mod channels {
         pub mod task_recovery {
             pub(crate) fn quiet_leader_intake() -> bool {
