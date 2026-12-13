@@ -1,0 +1,52 @@
+diff --git a/src/openhuman/agent/harness/engine/core.rs b/src/openhuman/agent/harness/engine/core.rs
+index 153231f..004655d 100644
+--- a/src/openhuman/agent/harness/engine/core.rs
++++ b/src/openhuman/agent/harness/engine/core.rs
+@@ -346,2 +346,8 @@ pub(crate) async fn run_turn_engine(
+         let (delta_tx_opt, delta_forwarder) = progress.make_stream_sink((iteration + 1) as u32);
++        #[cfg(feature = "channel-matrix")]
++        let (delta_tx_opt, delta_forwarder) = match (delta_tx_opt, delta_forwarder) {
++            (None, None) => crate::openhuman::channels::task_progress::reasoning_stream()
++                .map_or((None, None), |(tx, handle)| (Some(tx), Some(handle))),
++            native => native,
++        };
+
+diff --git a/src/openhuman/channels/matrix_direct.rs b/src/openhuman/channels/matrix_direct.rs
+index 579bf66..ee7e2e7 100644
+--- a/src/openhuman/channels/matrix_direct.rs
++++ b/src/openhuman/channels/matrix_direct.rs
+@@ -6,2 +6,3 @@ mod tests;
+ mod group_controls;
++pub(crate) use group_controls::media_body;
+ use super::traits::ChannelMessage;
+@@ -143,3 +144,3 @@ impl DirectRun {
+             "com.agentteams.execution": {"run_id": self.id, "status": status,
+-                "capabilities": ["stop", "steer"], "steering_mode": "native"}});
++                "capabilities": ["stop", "steer", "steer_media"], "steering_mode": "native"}});
+         if let Err(error) = self.room.send_raw("m.room.message", content).await {
+diff --git a/src/openhuman/channels/providers/matrix.rs b/src/openhuman/channels/providers/matrix.rs
+index 3593de2..0a37d4f 100644
+--- a/src/openhuman/channels/providers/matrix.rs
++++ b/src/openhuman/channels/providers/matrix.rs
+@@ -904,2 +904,15 @@ impl Channel for MatrixChannel {
+                         MessageType::Notice(content) => content.body.clone(),
++                        MessageType::Image(_) | MessageType::File(_) => {
++                            let content = &raw["content"];
++                            let Some(mxc) = content["url"].as_str() else { return };
++                            let body = content["body"].as_str().unwrap_or_default();
++                            let name = content["filename"].as_str().unwrap_or(body);
++                            let Ok(text) = crate::openhuman::channels::matrix_direct::media_body(
++                                &client, event.event_id.as_str(), body, mxc, name,
++                            ).await else {
++                                tracing::warn!("Matrix attachment unavailable, deferring input");
++                                return;
++                            };
++                            text
++                        }
+                         _ => return,
+@@ -910,3 +923,4 @@ impl Channel for MatrixChannel {
+                 let body = crate::openhuman::approval::hitl::approval_body(&raw["content"], my_user_id.as_str()).unwrap_or(body);
+-                if crate::openhuman::approval::matrix::answer(
++                if !matches!(&event.content.msgtype, MessageType::Image(_) | MessageType::File(_))
++                    && crate::openhuman::approval::matrix::answer(
+                     room.room_id().as_str(),
