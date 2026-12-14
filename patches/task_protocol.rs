@@ -158,6 +158,10 @@ pub(crate) async fn scope<F: Future>(
             "Native Human source identities are unavailable"
         );
         context["sources"] = sources;
+        if role == "team_leader" && std::env::var_os("AGENTTEAMS_CONTROLLER_URL").is_some() {
+            let room = bridge(json!({"operation":"room_context","room":msg.reply_target})).await?;
+            context.as_object_mut().unwrap().extend(room.as_object().cloned().unwrap_or_default());
+        }
     }
     if context["role"] == "manager" {
         let middle_path = home().join(".agentteams/task-delivery-context.json");
