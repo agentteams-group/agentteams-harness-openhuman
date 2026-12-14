@@ -144,6 +144,8 @@ def call(arguments):
    return {{'ok':True,'outcome':'input_changed','noTaskRegistered':True,'sourceEventId':'$first','inputs':[{{'eventId':'$later','roomId':'!room:test','userId':'@human:test','body':'Own later Human amendment 3f21'}}]}}
   return {{'sourceEventId':'$first','task':{{'id':'main','kind':'main','status':'planned'}},'notification':{{'eventId':'handoff','status':'queued','recipient':'leader'}}}}
  identity=arguments['taskId']
+ if identity=='bound-main':
+  return {{'task':{{'id':identity,'roomId':'!bound:test','kind':'main','status':'in_progress'}}}}
  if arguments['action']=='begin':
   task_root=Path({base:?})/'tasks'/identity
   return {{'task':{{'id':identity,'status':'in_progress','mainTaskId':'main','projectId':'','assignedTo':'one','assignmentId':'dispatch'}},'taskDirectory':str(task_root),'outputDirectory':str(task_root/'workspace'),'scratchDirectory':str(task_root/'workspace/.scratch'),'inputs':[{{'files':[{{'path':'/verified/result.json','preview':'Entire upstream body 7d21'}}]}}]}}
@@ -154,6 +156,8 @@ async def notify(event,native,action):
  assert native == '$handoff', 'Execution assignments must go directly to Task begin'
  return {{'active':True,'pending_task_ids':['main']}}
 def get(route):
+ if route=='tasks/room-context?roomId=%21bound%3Atest':
+  return {{'taskId':'bound-main','teamId':'team'}}
  if route.startswith('coordination/events/'):
   return {{'event_id':'notice','task_id':request['context']['execution'],'kind':'task_submitted','actor':'@worker:test','recipient':'@leader:test','room_id':'!room:test','native_id':'matrix:$actual-send'}}
  return {{'deliveries':[{{'eventId':'delivered-own','status':'completed','roomId':'!room:test','taskId':'completed-main','reportMessageId':'$report','report':'Own delivered result 9e27','artifacts':[]}}]}}
@@ -242,6 +246,20 @@ except Exception as error:
         })
         .await
         .unwrap();
+
+        std::env::set_var("AGENTTEAMS_CONTROLLER_URL", "http://controller.invalid");
+        let followup = ChannelMessage {
+            id: "$human-followup".into(),
+            reply_target: "!bound:test".into(),
+            sender: "@human:test".into(),
+        };
+        native::scope(&followup, "leader-session", async {
+            let mut history = vec![];
+            native::prepare(&mut history).await.unwrap();
+            assert!(history.iter().any(|message| message.content.contains("bound-main")));
+            assert!(native::allowed_tool("shell"));
+        }).await.unwrap();
+        std::env::remove_var("AGENTTEAMS_CONTROLLER_URL");
 
         for id in ["$settled-plan", "$unverified-plan"] {
             native::register(id, json!({"teamharness_coordination":{
