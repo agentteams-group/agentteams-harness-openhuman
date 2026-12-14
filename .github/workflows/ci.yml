@@ -87,6 +87,7 @@ jobs:
           cargo test --locked --lib --no-default-features --features channel-matrix agentteams_native_steer_
           cargo test --locked --lib --no-default-features --features channel-matrix shell_timeout_constant_is_reasonable
           cargo test --locked --lib --no-default-features --features channel-matrix channels::task_progress::tests
+          cargo test --locked --lib --no-default-features --features channel-matrix manager_reads_live_matrix_allowlist_from_worker_home
           cargo test --locked --lib --no-default-features --features channel-matrix worker_sync::tests
           cargo test --locked --lib --no-default-features --features channel-matrix channels::task_recovery::tests
           cargo test --locked --lib --no-default-features --features channel-matrix channels::session_receipts::tests
