@@ -289,7 +289,7 @@ if [ -n "${WORKER_NAME}" ]; then
         if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
             return
         fi
-        python3 - "${WORKSPACE}" <<'PY'
+        python3 - "${WORKSPACE}" "${NATIVE_ROLE}" <<'PY'
 from pathlib import Path
 import sys
 import yaml
@@ -298,6 +298,9 @@ home = Path(sys.argv[1])
 record = home / "runtime/runtime.yaml"
 if record.is_file():
     names = (yaml.safe_load(record.read_text()) or {}).get("desired", {}).get("skills", [])
+    # Manager built-ins are projected separately from the assigned Worker skills.
+    if sys.argv[2] == "manager":
+        names = [*names, "gateway-management"]
     root = (home / "skills").resolve()
     for name in dict.fromkeys(names):
         skill = (root / name / "SKILL.md").resolve()
