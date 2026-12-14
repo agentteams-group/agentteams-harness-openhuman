@@ -1562,7 +1562,7 @@ index 1e343d5..d126994 100644
          events::room::message::{
              MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
          },
-@@ -88,6 +91,70 @@ struct RoomAliasResponse {
+@@ -88,6 +91,72 @@ struct RoomAliasResponse {
  }
  
  impl MatrixChannel {
@@ -1606,9 +1606,11 @@ index 1e343d5..d126994 100644
 +        let Ok(home) = std::env::var("AGENTTEAMS_WORKER_HOME") else {
 +            return false;
 +        };
-+        let Ok(data) =
-+            std::fs::read_to_string(std::path::Path::new(&home).join("agent-config/openclaw.json"))
-+        else {
++        Self::manager_sender_allowed(std::path::Path::new(&home), sender, direct)
++    }
++
++    fn manager_sender_allowed(home: &std::path::Path, sender: &str, direct: bool) -> bool {
++        let Ok(data) = std::fs::read_to_string(home.join("openclaw.json")) else {
 +            return false;
 +        };
 +        let Ok(config) = serde_json::from_str::<serde_json::Value>(&data) else {
@@ -1633,7 +1635,7 @@ index 1e343d5..d126994 100644
      fn normalize_optional_field(value: Option<String>) -> Option<String> {
          value
              .map(|entry| entry.trim().to_string())
-@@ -480,9 +547,107 @@ impl Channel for MatrixChannel {
+@@ -480,9 +549,107 @@ impl Channel for MatrixChannel {
          "matrix"
      }
  
@@ -1742,7 +1744,7 @@ index 1e343d5..d126994 100644
          let target_room: OwnedRoomId = target_room_id.parse()?;
  
          let mut room = client.get_room(&target_room);
-@@ -499,15 +664,41 @@ impl Channel for MatrixChannel {
+@@ -499,15 +666,41 @@ impl Channel for MatrixChannel {
              anyhow::bail!("Matrix room '{}' is not in joined state", target_room_id);
          }
  
@@ -1787,7 +1789,7 @@ index 1e343d5..d126994 100644
  
          let target_room: OwnedRoomId = target_room_id.parse()?;
          let my_user_id: OwnedUserId = match self.get_my_user_id().await {
-@@ -525,9 +716,55 @@ impl Channel for MatrixChannel {
+@@ -525,9 +718,55 @@ impl Channel for MatrixChannel {
          };
          let client = self.matrix_client().await?;
  
@@ -1844,7 +1846,7 @@ index 1e343d5..d126994 100644
  
          tracing::info!(
              "Matrix channel listening on room {} (configured as {})...",
-@@ -540,39 +777,139 @@ impl Channel for MatrixChannel {
+@@ -540,39 +779,139 @@ impl Channel for MatrixChannel {
              std::collections::HashSet::new(),
          )));
  
@@ -1993,7 +1995,7 @@ index 1e343d5..d126994 100644
                  if !MatrixChannel::has_non_empty_body(&body) {
                      return;
                  }
-@@ -581,27 +913,121 @@ impl Channel for MatrixChannel {
+@@ -581,27 +915,121 @@ impl Channel for MatrixChannel {
                  {
                      let mut guard = dedupe.lock().await;
                      let (recent_order, recent_lookup) = &mut *guard;
@@ -2124,9 +2126,30 @@ diff --git a/src/openhuman/channels/providers/matrix_tests.rs b/src/openhuman/ch
 index aec8edd..0a98ca7 100644
 --- a/src/openhuman/channels/providers/matrix_tests.rs
 +++ b/src/openhuman/channels/providers/matrix_tests.rs
-@@ -1,5 +1,64 @@
+@@ -1,5 +1,85 @@
  use super::*;
  
++#[test]
++fn manager_reads_live_matrix_allowlist_from_worker_home() {
++    let home = tempfile::tempdir().unwrap();
++    let allowed = |sender, direct| MatrixChannel::manager_sender_allowed(home.path(), sender, direct);
++    let config = home.path().join("openclaw.json");
++    assert!(!allowed("@admin:test", true));
++    std::fs::write(
++        &config,
++        r#"{"channels":{"matrix":{"dm":{"allowFrom":["@admin:test"]},"groupAllowFrom":["@group:test"]}}}"#,
++    )
++    .unwrap();
++    assert!(allowed("@admin:test", true));
++    assert!(!allowed("@admin:other", true));
++    assert!(!allowed("@group:test", true));
++    assert!(allowed("@group:test", false));
++    std::fs::write(&config, "{}").unwrap();
++    assert!(!allowed("@admin:test", true));
++    std::fs::write(&config, "invalid").unwrap();
++    assert!(!allowed("@admin:test", true));
++}
++
 +#[tokio::test]
 +async fn dashboard_approval_round_trip_uses_native_waiter_and_committed_receipt() {
 +    use crate::openhuman::approval::{matrix, ApprovalRequest, ApprovalResponse};

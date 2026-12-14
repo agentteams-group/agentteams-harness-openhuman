@@ -289,7 +289,7 @@ if [ -n "${WORKER_NAME}" ]; then
         if [ -n "${AGENTTEAMS_OPENHUMAN_RUNTIME_VIEW:-}" ]; then
             return
         fi
-        python3 - "${WORKSPACE}" <<'PY'
+        python3 - "${WORKSPACE}" "${NATIVE_ROLE}" <<'PY'
 from pathlib import Path
 import sys
 import yaml
@@ -298,12 +298,27 @@ home = Path(sys.argv[1])
 record = home / "runtime/runtime.yaml"
 if record.is_file():
     names = (yaml.safe_load(record.read_text()) or {}).get("desired", {}).get("skills", [])
+    # Manager built-ins are projected separately from the assigned Worker skills.
+    if sys.argv[2] == "manager":
+        names = [*names, "gateway-management"]
     root = (home / "skills").resolve()
     for name in dict.fromkeys(names):
         skill = (root / name / "SKILL.md").resolve()
         if skill.is_relative_to(root) and skill.is_file():
+            body = skill.read_text()
+            if sys.argv[2] == "manager" and name == "gateway-management":
+                # The general save examples contain placeholders that are not credentials.
+                body = body.partition("## Secure credential input")[2].partition("\n## ")[0]
+                if not body:
+                    continue
+                body = "Secure credential input" + body + (
+                    "\nAfter a saved receipt, use only agt gateway models get NAME and "
+                    "agt gateway models verify NAME --model MODEL_ID for a model connection. "
+                    "If verification fails, report that it was saved but verification failed and stop. "
+                    "Never write files, run save, use placeholder credentials or request a key in chat."
+                )
             print("\nYour assigned Skill instructions (already loaded; do not reread): " + name)
-            print(skill.read_text())
+            print(body)
 PY
     }
     # Channel turns load SOUL.md directly; the definition supplies tool scope.
