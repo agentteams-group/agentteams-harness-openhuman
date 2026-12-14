@@ -32,7 +32,11 @@ def test_member_prompt_loads_only_assigned_skill_bodies_and_refreshes(tmp_path, 
     (tmp_path / 'SOUL.md').write_text('你使用中文沟通。')
     (tmp_path / 'runtime').mkdir()
     (tmp_path / 'runtime/runtime.yaml').write_text(yaml.safe_dump({'desired': {'skills': ['tester', 'escape']}}))
-    for name, body in [('gateway-management', 'Gateway credential instructions'), ('tester', '核对准确 head，使用真实浏览器验收。'), ('unassigned', '不应加载的其他小队规则。')]:
+    for name, body in [
+        ('gateway-management', '## Secure credential input in a private Dashboard chat\nGateway credential instructions\n## Models\nUSER_SUPPLIED_API_KEY'),
+        ('tester', '核对准确 head，使用真实浏览器验收。'),
+        ('unassigned', '不应加载的其他小队规则。'),
+    ]:
         directory = tmp_path / 'skills' / name
         directory.mkdir(parents=True)
         (directory / 'SKILL.md').write_text(body)
@@ -51,6 +55,7 @@ def test_member_prompt_loads_only_assigned_skill_bodies_and_refreshes(tmp_path, 
         assert result.returncode == 0, result.stderr
         assert result.stdout.count(body) == 1
         assert result.stdout.count('Gateway credential instructions') == (1 if role == 'manager' else 0)
+        assert 'USER_SUPPLIED_API_KEY' not in result.stdout
         assert '不应加载' not in result.stdout
         assert '不应读取' not in result.stdout
 
