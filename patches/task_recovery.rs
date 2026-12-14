@@ -210,6 +210,10 @@ pub(crate) async fn rpc(mut request: Value) -> Result<Value, &'static str> {
     }
 }
 
+fn task_source_ids(id: &str) -> Vec<String> {
+    id.starts_with('$').then(|| id.to_owned()).into_iter().collect()
+}
+
 pub(crate) fn source(room: &str, task: &str, event: &str) {
     let mut pending = SOURCES.lock().unwrap();
     let events = pending.entry(digest(&json!([room, task]))).or_default();
@@ -1225,7 +1229,7 @@ async fn scan(
         super::task_protocol::register_recovered(&id, json!({"agent_matrix_user_id":own}));
         RUNS.lock().unwrap().insert(id.clone(), run.clone());
         if let Some(matrix_room) = client.get_room(&room_id) {
-            super::matrix_direct::register(matrix_room, id.clone(), own.to_owned(), Vec::new(), Vec::new());
+            super::matrix_direct::register(matrix_room, id.clone(), own.to_owned(), Vec::new(), task_source_ids(&id));
             if let Some(control) = super::matrix_direct::get(&id) {
                 control.group.enabled.store(true, Ordering::Release);
             }
@@ -1292,6 +1296,12 @@ pub(crate) fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_task_carries_only_a_real_matrix_source() {
+        assert_eq!(task_source_ids("$assignment"), ["$assignment"]);
+        assert!(task_source_ids("recovery:local").is_empty());
+    }
 
     #[test]
     fn blocked_owned_task_keeps_supplements_and_control_history_out_of_inference() {
