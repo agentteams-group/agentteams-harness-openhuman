@@ -34,7 +34,15 @@ class Gateway(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"error":{"message":"caller-owned authentication required"}}')
             return
-        assert self.path == "/v1/chat/completions", self.path
+        responses = payload["model"] == "gpt-6.3-astra"
+        assert self.path == ("/v1/responses" if responses else "/v1/chat/completions"), self.path
+        if responses:
+            assert payload["store"] is False
+            assert any(t["type"] == "function" and t["name"] == "file_write" for t in payload["tools"])
+            assert len(payload["tools"]) <= 128
+            if self.accepted:
+                assert any(t.get("type") == "function_call" and t["call_id"] == "call-0" for t in payload["input"])
+                assert any(t.get("type") == "function_call_output" and t["call_id"] == "call-0" for t in payload["input"])
         stage = len(type(self).accepted)
         type(self).accepted.append(payload)
         actions = [("file_write", {"path": "io.txt", "content": MARKER}),
@@ -42,7 +50,7 @@ class Gateway(BaseHTTPRequestHandler):
         if stage < len(actions):
             name, args = actions[stage]
             # Standalone local servers retain the SDK's prompt-guided mode.
-            if self.native_tools:
+            if self.native_tools and not responses:
                 if stage == 0:
                     assert SKILL_MARKER in json.dumps(payload["messages"]), "assigned Skill missing from native model input"
                     print("PASS: assigned Skill is present in the actual model input", flush=True)
@@ -54,11 +62,15 @@ class Gateway(BaseHTTPRequestHandler):
         else:
             content = "NATIVE_LOCAL_GATEWAY_OK"
         message = {"role": "assistant", "content": content}
-        if stage < len(actions) and self.native_tools:
+        if stage < len(actions) and self.native_tools and not responses:
             message["tool_calls"] = tool_calls
         data = json.dumps({"id": f"local-{stage}", "object": "chat.completion",
             "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if message.get("tool_calls") else "stop"}],
             "usage": {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}}).encode()
+        if responses:
+            item = ({"type": "function_call", "call_id": f"call-{stage}", "name": name, "arguments": json.dumps(args)}
+                    if stage < len(actions) else {"type": "message", "content": [{"type": "output_text", "text": content}]})
+            data = json.dumps({"status": "completed", "output": [item]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -73,7 +85,7 @@ def run(env, *args, check=True):
     return result
 
 
-def configure(root, endpoint, *, managed=False, matrix=None):
+def configure(root, endpoint, *, managed=False, matrix=None, model="fixture-model"):
     private = root / "workspace"
     actions = private / "actions"
     private.mkdir(); actions.mkdir()
@@ -85,7 +97,7 @@ def configure(root, endpoint, *, managed=False, matrix=None):
         "member": {"runtime": "openhuman", "runtimeName": "worker", "matrixUserId": matrix["user_id"], "personalRoomId": matrix["room_id"]},
         "storage": {"memberPrefix": "agents/worker"},
         "matrix": {"transport": {"homeserver": matrix["homeserver"], "dm": matrix.get("dm", {"policy": "open"})}},
-        "desired": {"skills": ["fixture-skill"], "model": {"model": "fixture-model", "gatewayUrl": endpoint}},
+        "desired": {"skills": ["fixture-skill"], "model": {"model": model, "gatewayUrl": endpoint}},
         "credentials": {"matrixTokenEnv": "SMOKE_MATRIX_BINDING", "gatewayKeyEnv": "SMOKE_MODEL_BINDING"}}))
     env = {**os.environ, "WORKSPACE": str(root), "HOME": str(root), "OPENHUMAN_WORKSPACE": str(root),
         "OPENHUMAN_ACTION_DIR": str(actions), "OPENHUMAN_CONFIG": str(root / "config.toml"),
@@ -177,6 +189,13 @@ def main():
             last = Gateway.accepted[-1]["messages"]
             assert MARKER in json.dumps(last)
             assert any(m.get("role") == "tool" for m in last), "native tool results were not preserved"
+        Gateway.accepted.clear()
+        with tempfile.TemporaryDirectory() as temp:
+            env, private, actions = configure(Path(temp), endpoint, managed=True, model="gpt-6.3-astra")
+            result = chat(env)
+            assert result.returncode == 0 and "NATIVE_LOCAL_GATEWAY_OK" in result.stdout
+            assert (actions / "io.txt").read_text() == MARKER
+            assert len(Gateway.accepted) == 4 and MARKER in json.dumps(Gateway.accepted[-1]["input"])
         print("PASS: actual managed native function schemas/calls/results and assigned Skill reached the model; standalone local XML unchanged")
         print("PASS: actual release CLI startup -> authenticated local-openai Gateway -> native file_write/read/pwd; runtime/consent/key gates and cloud sessions preserved; wrong own-key rejected; no vendor session or real model")
     finally:

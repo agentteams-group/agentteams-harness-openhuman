@@ -71,7 +71,9 @@ def check(config):
     headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
     payload = {"model": model, "messages": [{"role": "user", "content": "Reply with one word: ok"}], "max_tokens": 256, "stream": False}
     suffix = "/chat/completions"
-    if wire == "chat" and model.rsplit("/", 1)[-1].lower().startswith("gpt-"):
+    if wire == "chat" and model.rsplit("/", 1)[-1].lower().startswith("gpt-6."):
+        wire = "responses"
+    elif wire == "chat" and model.rsplit("/", 1)[-1].lower().startswith("gpt-"):
         payload["max_completion_tokens"] = payload.pop("max_tokens")
     if wire == "messages":
         suffix = "/messages"
