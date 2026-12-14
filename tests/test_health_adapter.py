@@ -59,6 +59,21 @@ class HealthContractTests(unittest.TestCase):
             'TEAMHARNESS_RUNTIME_CONFIG':str(self.home / 'runtime/runtime.yaml'),'OPENCLAW_CONFIG_PATH':str(self.native),
             'TEST_MEMBER_KEY':'fixture-key','CODEX_AUTH_MODE':'gateway','QODER_MODEL_ROUTE':'gateway'}))
 
+    def test_gpt6_probe_matches_managed_function_calls(self):
+        base, key, _, wire = adapter.configuration()
+        self.server.body = {'status':'completed','output':[{'content':[{'type':'output_text','text':'ok'}]}]}
+        self.assertEqual(adapter.check((base, key, "route/gpt-6.3-astra", wire))["status"], "ok")
+        path, _, payload = self.server.requests[0]
+        self.assertEqual(path, "/tenant/v1/responses")
+        self.assertIs(payload["store"], False)
+
+    def test_gpt_chat_uses_supported_completion_limit(self):
+        base, key, _, wire = adapter.configuration()
+        adapter.check((base, key, "route/gpt-5", wire))
+        payload = self.server.requests[0][2]
+        self.assertEqual(payload.get("max_completion_tokens"), 256)
+        self.assertNotIn("max_tokens", payload)
+
     def test_effective_binding_and_native_wire_are_used_without_agent_execution(self):
         result = adapter.check(adapter.configuration())
         self.assertEqual(result, {'status':'ok','reason':'ok'})

@@ -138,7 +138,11 @@ sys.path.insert(0,str(base))
 spec=importlib.util.spec_from_file_location('binding_fixture',base/'task_native.py')
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 request=json.load(sys.stdin)
+if request['operation']=='prepare_event' and request['event']['kind']=='main_task_ready':
+ print(json.dumps({{'completion':'main'}}));sys.exit()
 def call(arguments):
+ if arguments['action']=='complete':
+  return {{'task':{{'id':'main','kind':'main','status':'completed','completionId':'done'}},'notification':{{'eventId':'final','status':'queued','recipient':'manager'}}}}
  if arguments['action']=='create':
   if not arguments['_nativeSource'].get('frontierEventId'):
    return {{'ok':True,'outcome':'input_changed','noTaskRegistered':True,'sourceEventId':'$first','inputs':[{{'eventId':'$later','roomId':'!room:test','userId':'@human:test','body':'Own later Human amendment 3f21'}}]}}
@@ -151,6 +155,10 @@ def call(arguments):
   return {{'task':{{'id':identity,'status':'in_progress','mainTaskId':'main','projectId':'','assignedTo':'one','assignmentId':'dispatch'}},'taskDirectory':str(task_root),'outputDirectory':str(task_root/'workspace'),'scratchDirectory':str(task_root/'workspace/.scratch'),'inputs':[{{'files':[{{'path':'/verified/result.json','preview':'Entire upstream body 7d21'}}]}}]}}
  return {{'task':{{'id':identity,'status':'submitted','submissionId':'candidate'}},'notification':{{'eventId':'notice','status':'queued','recipient':'leader'}}}}
 async def notify(event,native,action):
+ if native.startswith('$close-'):
+  assert event=='a'*32
+  if action=='retry': (Path({base:?})/'retry').write_text(native)
+  return {{'active': True}}
  if native == '$settled-plan': return {{'active':False,'settled':True}}
  if native == '$unverified-plan': return {{'active':False}}
  assert native == '$handoff', 'Execution assignments must go directly to Task begin'
@@ -247,6 +255,33 @@ except Exception as error:
         .await
         .unwrap();
 
+        for (id, answer, receipt, retry) in [
+            ("$close-report", "report", false, false),
+            ("$close-settled", "NO_REPLY", true, false),
+            ("$close-silent", " NO_REPLY\n", false, true),
+            ("$close-empty", "", false, true),
+        ] {
+            native::register(id, json!({"teamharness_coordination":{
+                "id":"a".repeat(32),"kind":"main_task_ready","main_task_id":"main"}}));
+            let msg = ChannelMessage {
+                id: id.into(), reply_target: "!room:test".into(), sender: "@leader:test".into(),
+            };
+            let response = native::scope_reply(&msg, "leader-session", async {
+                if receipt {
+                    let result = native::TaskTool.execute(json!({"action":"complete","taskId":"main","report":"ok"})).await?;
+                    assert!(!result.is_error);
+                    assert!(native::completed().is_some());
+                }
+                Ok(answer.to_owned())
+            }).await.unwrap();
+            let path = root.path().join("retry");
+            assert_eq!(path.exists(), retry);
+            if retry {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), id);
+                std::fs::remove_file(path).unwrap();
+            }
+            assert_eq!(response, if answer == "report" { "report" } else { "" });
+        }
         std::env::set_var("AGENTTEAMS_CONTROLLER_URL", "http://controller.invalid");
         let followup = ChannelMessage {
             id: "$human-followup".into(),
@@ -299,10 +334,16 @@ except Exception as error:
             assert!(history.iter().any(|message| message.content.contains("agt gateway secure-input")
                 && message.content.contains("@human:test")));
             assert!(history.iter().any(|message|message.content.contains("Own delivered result 9e27")));
-            let refs=history.iter().find_map(|message|message.content.strip_prefix("[Task input references]\n")).unwrap();
-            let input_id=serde_json::from_str::<serde_json::Value>(refs).unwrap()[0]["inputId"].clone();
+            assert!(history.iter().any(|message|message.content.contains("Omit inputId and relatedInputIds")));
+            assert!(!history.iter().any(|message|message.content.contains("[Task input references]")));
             let update=native::TaskTool.execute(json!({"action":"create","leader":"leader","title":"Own original request"})).await.unwrap();
             assert!(!update.is_error);
+            let mut multi = vec![];
+            native::prepare(&mut multi).await.unwrap();
+            let refs=multi.iter().find_map(|message|message.content.strip_prefix("[Task input references]\n")).unwrap();
+            let refs=serde_json::from_str::<serde_json::Value>(refs).unwrap();
+            assert_eq!(refs.as_array().unwrap().len(), 2);
+            let input_id=refs[0]["inputId"].clone();
             let blocked=native::TaskTool.execute(json!({"action":"create","leader":"leader","title":"Before native checkpoint"})).await.unwrap();
             assert!(blocked.is_error);
             native::attach_pending(&mut history).await.unwrap();

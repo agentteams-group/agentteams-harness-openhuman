@@ -73,6 +73,38 @@ pub(crate) fn checkpoint(
     std::fs::File::open(directory)?.sync_all()
 }
 
+// A room can have several independent sender histories. Only retain the
+// last native request's occupancy, never its contents or a resumable handle.
+pub(crate) fn record_context(room: &str, sample: Option<(u64, u64)>) {
+    if let Some(dir) = std::env::var_os("AGENTTEAMS_CONTEXT_DIR") {
+        let _ = save_sample(Path::new(&dir), room, sample);
+    }
+}
+
+fn save_sample(dir: &Path, room: &str, sample: Option<(u64, u64)>) -> std::io::Result<()> {
+    let key = format!("{:x}", Sha256::digest(room.as_bytes()));
+    let path = dir.join(key);
+    let Some((used, window)) = sample.filter(|(_, w)| *w > 0) else {
+        return std::fs::remove_file(path);
+    };
+    let temp = path.with_extension(format!("{:?}", std::thread::current().id()));
+    std::fs::write(&temp, format!("[{used},{window}]"))?;
+    std::fs::rename(temp, path)
+}
+
+#[test]
+fn usage_keeps_only_latest_sample_and_forgets_unknown_models() {
+    let root = std::env::temp_dir().join(format!("context-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    save_sample(&root, "!room", Some((53, 200))).unwrap();
+    save_sample(&root, "!room", Some((12, 200))).unwrap();
+    let path = root.join(format!("{:x}", Sha256::digest(b"!room")));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[12,200]");
+    save_sample(&root, "!room", None).unwrap();
+    assert!(!path.exists());
+    std::fs::remove_dir(root).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

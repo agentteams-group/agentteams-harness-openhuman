@@ -559,10 +559,23 @@ index f130ce3..9f24084 100644
          let chat_result = provider
              .chat(
                  ChatRequest {
-@@ -325,6 +365,21 @@ pub(crate) async fn run_turn_engine(
+@@ -325,6 +365,34 @@ pub(crate) async fn run_turn_engine(
              )
              .await;
  
++        #[cfg(feature = "channel-matrix")]
++        if let Ok(response) = &chat_result {
++            let _ = crate::openhuman::approval::matrix::CONTEXT.try_with(|ctx| {
++                let sample = response.usage.as_ref().and_then(|u| {
++                    let window = (u.context_window > 0)
++                        .then_some(u.context_window)
++                        .or_else(|| context_window_for_model(model))?;
++                    let used = u.input_tokens.saturating_add(u.output_tokens);
++                    (used > 0).then_some((used, window))
++                });
++                crate::openhuman::channels::session_receipts::record_context(&ctx.room, sample);
++            });
++        }
 +        #[cfg(feature = "channel-matrix")]
 +        native_model.finish(
 +            chat_result.is_ok(),
@@ -1190,7 +1203,7 @@ index 0000000..bd28722
 +    source_event_ids: Vec<String>,
 +) {
 +    let run = Arc::new(DirectRun {
-+        assistant: super::task_protocol::assistant_notification(&id),
++        assistant: super::task_protocol::notification_is(&id, "assistant_digest"),
 +        id: id.clone(),
 +        sender,
 +        inputs,
@@ -1527,7 +1540,7 @@ index 6a2c2f1..5aa0025 100644
  pub(crate) mod context;
  mod routes;
  mod runtime;
-+mod session_receipts;
++pub(crate) mod session_receipts;
  
  #[cfg(test)]
  mod tests;
@@ -2237,7 +2250,7 @@ index 23a5fe9..482f829 100644
      let route = get_route_selection(ctx.as_ref(), &history_key);
      let active_provider = match get_or_create_provider(ctx.as_ref(), &route.provider).await {
          Ok(provider) => provider,
-@@ -863,11 +876,52 @@ pub(crate) async fn process_channel_message(
+@@ -863,11 +876,54 @@ pub(crate) async fn process_channel_message(
      let mut history = vec![ChatMessage::system(ctx.system_prompt.as_str())];
      history.append(&mut prior_turns);
      history.push(ChatMessage::user(&enriched_message));
@@ -2281,9 +2294,11 @@ index 23a5fe9..482f829 100644
 -        .as_ref()
 -        .is_some_and(|ch| ch.supports_draft_updates());
 +    #[cfg(feature = "channel-matrix")]
-+    let assistant_turn = crate::openhuman::channels::task_protocol::assistant_notification(&msg.id);
++    let assistant_turn = crate::openhuman::channels::task_protocol::notification_is(&msg.id, "assistant_digest");
 +    #[cfg(feature = "channel-matrix")]
-+    let task_streaming_allowed = task_run.is_none() && !assistant_turn;
++    let closure_turn = crate::openhuman::channels::task_protocol::notification_is(&msg.id, "main_task_ready");
++    #[cfg(feature = "channel-matrix")]
++    let task_streaming_allowed = task_run.is_none() && !assistant_turn && !closure_turn;
 +    #[cfg(not(feature = "channel-matrix"))]
 +    let task_streaming_allowed = true;
 +    let use_streaming = task_streaming_allowed
@@ -2325,7 +2340,7 @@ index 23a5fe9..482f829 100644
 +            });
 +            matrix::scope(context, history_key.clone(), async {
 +                if std::env::var_os("AGENTTEAMS_CONTROLLER_URL").is_some() {
-+                    crate::openhuman::channels::task_protocol::scope(&msg, &history_key, agent_call).await?
++                    crate::openhuman::channels::task_protocol::scope_reply(&msg, &history_key, agent_call).await
 +                } else {agent_call.await}
 +            }).await
 +        } else if channel_has_approval_surface(&msg.channel) {
@@ -2409,7 +2424,7 @@ index 23a5fe9..482f829 100644
 +    }
 +
 +    #[cfg(feature = "channel-matrix")]
-+    if assistant_turn {
++    if assistant_turn || (closure_turn && matches!(&llm_result, Ok(Ok(text)) if text.is_empty())) {
 +        return;
 +    }
 +

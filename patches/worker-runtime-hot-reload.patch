@@ -78,12 +78,16 @@ index f5af3b8..76f1140 100644
  
      // A channel's explicitly-registered `tools_registry` tools are always visible
      // to the model. The resolved agent's visible-tool scope is meant to filter the
-@@ -1084,7 +1116,7 @@ pub(crate) async fn process_channel_message(
+@@ -1084,7 +1116,11 @@ pub(crate) async fn process_channel_message(
      // channel-specific tool) would be filtered out and surfaced to the model as
      // "unknown tool". When the scope is `Wildcard` (`None`), no filter applies.
      let visible_tool_names = scoping.visible_tool_names.map(|mut set| {
 -        for tool in ctx.tools_registry.iter() {
-+        for tool in ctx.tools_registry.iter().chain(scoping.extra_tools.iter()) {
++        // Matrix workers register the entire native catalog. Keep the named
++        // role scope and live MCP tools instead of advertising every builtin.
++        let managed = msg.channel == "matrix"
++            && std::env::var_os("AGENTTEAMS_CONTROLLER_URL").is_some();
++        for tool in ctx.tools_registry.iter().filter(|_| !managed).chain(scoping.extra_tools.iter()) {
              set.insert(tool.name().to_string());
          }
          set
@@ -190,3 +194,163 @@ index 346da3b..da8910b 100644
  mod startup;
  mod supervision;
  
+diff --git a/src/openhuman/inference/provider/compatible.rs b/src/openhuman/inference/provider/compatible.rs
+--- a/src/openhuman/inference/provider/compatible.rs
++++ b/src/openhuman/inference/provider/compatible.rs
+@@ -2063,2 +2063,18 @@
+         };
++
++        if self.name == "local-openai"
++            && std::env::var_os("AGENTTEAMS_CONTROLLER_URL").is_some()
++            && std::env::var_os("AGENTTEAMS_PROCESS_ID").is_some()
++            && model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase().starts_with("gpt-6.")
++        {
++            let response = self.managed_tool_response(
++                credential, model, &effective_messages, tools.unwrap_or_default(),
++            ).await?;
++            if let (Some(tx), Some(text)) = (request.stream, &response.text) {
++                let _ = tx.send(crate::openhuman::inference::provider::ProviderDelta::TextDelta {
++                    delta: text.clone(),
++                }).await;
++            }
++            return Ok(response);
++        }
+
+@@ -2746 +2762,118 @@
+ mod tests;
++
++// Managed GPT-6 models require Responses for native tools. Keep the host's
++// normal tool loop and credentials, including call IDs across tool results.
++impl OpenAiCompatibleProvider {
++    async fn managed_tool_response(
++        &self,
++        credential: Option<&str>,
++        model: &str,
++        messages: &[ChatMessage],
++        mut tools: Vec<serde_json::Value>,
++    ) -> anyhow::Result<ProviderChatResponse> {
++        use serde_json::{json, Value};
++        let mut input = Vec::new();
++        for msg in Self::convert_messages_for_native(messages) {
++            if let Some(call_id) = msg.tool_call_id {
++                input.push(
++                    json!({"type":"function_call_output","call_id":call_id,"output":msg.content}),
++                );
++                continue;
++            }
++            if let Some(content) = msg.content {
++                let content = match content {
++                    MessageContent::Text(text) => Value::String(text),
++                    MessageContent::Parts(parts) => Value::Array(
++                        parts
++                            .into_iter()
++                            .map(|part| match part {
++                                compatible_types::ContentPart::Text { text } => {
++                                    json!({"type":"input_text","text":text})
++                                }
++                                compatible_types::ContentPart::ImageUrl { image_url } => {
++                                    json!({"type":"input_image","image_url":image_url.url})
++                                }
++                            })
++                            .collect(),
++                    ),
++                };
++                input.push(json!({"role":msg.role,"content":content}));
++            }
++            for call in msg.tool_calls.into_iter().flatten() {
++                let func = call
++                    .function
++                    .ok_or_else(|| anyhow::anyhow!("Missing tool function"))?;
++                input.push(
++                    json!({"type":"function_call","call_id":call.id,"name":func.name,
++                                  "arguments":normalize_function_arguments(func.arguments)}),
++                );
++            }
++        }
++        for tool in &mut tools {
++            let mut definition = tool["function"].take();
++            definition["type"] = json!("function");
++            definition["strict"] = json!(false);
++            *tool = definition;
++        }
++        let body = json!({"model":model,"input":input,"tools":tools,"store":false,"stream":false});
++        let response = self
++            .apply_auth_header(
++                self.http_client().post(self.responses_url()).json(&body),
++                credential,
++            )
++            .send()
++            .await?;
++        let status = response.status();
++        if !status.is_success() {
++            anyhow::bail!(
++                "Responses API error ({status}): {}",
++                super::sanitize_api_error(&response.text().await?)
++            );
++        }
++        let data: Value = serde_json::from_slice(&response.bytes().await?)?;
++        anyhow::ensure!(
++            data["status"] == "completed",
++            "Incomplete Responses API result"
++        );
++        let mut reply = ProviderChatResponse::default();
++        let mut text = String::new();
++        for item in data["output"]
++            .as_array()
++            .ok_or_else(|| anyhow::anyhow!("Missing Responses output"))?
++        {
++            match item["type"].as_str() {
++                Some("function_call") => reply.tool_calls.push(ProviderToolCall {
++                    id: serde_json::from_value(item["call_id"].clone())?,
++                    name: serde_json::from_value(item["name"].clone())?,
++                    arguments: serde_json::from_value(item["arguments"].clone())?,
++                }),
++                Some("message") => {
++                    for part in item["content"].as_array().into_iter().flatten() {
++                        if let Some(value) =
++                            part["text"].as_str().or_else(|| part["refusal"].as_str())
++                        {
++                            text.push_str(value);
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++        anyhow::ensure!(
++            !text.is_empty() || !reply.tool_calls.is_empty(),
++            "Empty Responses API result"
++        );
++        reply.text = (!text.is_empty()).then_some(text);
++        if let Some(usage) = data.get("usage") {
++            reply.usage = Some(ProviderUsageInfo {
++                input_tokens: usage["input_tokens"].as_u64().unwrap_or_default(),
++                output_tokens: usage["output_tokens"].as_u64().unwrap_or_default(),
++                cached_input_tokens: usage["input_tokens_details"]["cached_tokens"]
++                    .as_u64()
++                    .unwrap_or_default(),
++                ..Default::default()
++            });
++        }
++        Ok(reply)
++    }
++}
+diff --git a/src/openhuman/agent/harness/session/builder.rs b/src/openhuman/agent/harness/session/builder.rs
+--- a/src/openhuman/agent/harness/session/builder.rs
++++ b/src/openhuman/agent/harness/session/builder.rs
+@@ -930,2 +930,15 @@
++        // Headless agent_chat can run before the global definition registry
++        // exists. Apply the managed workspace scope on this path as well.
++        if agent_id == "orchestrator"
++            && std::env::var_os("AGENTTEAMS_CONTROLLER_URL").is_some()
++            && std::env::var_os("AGENTTEAMS_PROCESS_ID").is_some()
++        {
++            let path = config.workspace_dir.join("agents/orchestrator.toml");
++            let role = crate::openhuman::agent::harness::definition_loader::load_file(&path)?;
++            if let ToolScope::Named(names) = role.tools {
++                tools.retain(|tool| names.iter().any(|name| name == tool.name()));
++            }
++        }
++
+         // Filter tools by user preference stored in app state.
+         {

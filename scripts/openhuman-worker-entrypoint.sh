@@ -529,7 +529,9 @@ export OPENHUMAN_CONFIG="${WORKSPACE}/config.toml"
 export AGENTTEAMS_MATRIX_URL="${BRIDGE_HOMESERVER}"
 export AGENTTEAMS_WORKER_HOME="${WORKSPACE}"
 export AGENTTEAMS_WORKER_MATRIX_TOKEN="${BRIDGE_ACCESS_TOKEN}"
-python3 /opt/agentteams/scripts/lib/agentteams_receipts.py serve --runtime openhuman --workspace "${WORKSPACE}" &
+AGENTTEAMS_CONTEXT_DIR=$(mktemp -d)
+export AGENTTEAMS_CONTEXT_DIR
+PYTHONPATH="/opt/agentteams/scripts/lib:${PYTHONPATH:-}" python3 /opt/agentteams/scripts/room_context.py &
 cd "${WORKSPACE}"
 if [ -n "${AGENTTEAMS_STORAGE_PREFIX:-}" ]; then
     python3 /opt/agentteams/scripts/lib/harness_health.py --runtime openhuman --member "${AGENTTEAMS_WORKER_NAME}" --parent "$$" &
