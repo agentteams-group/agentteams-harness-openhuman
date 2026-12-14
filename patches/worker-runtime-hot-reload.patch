@@ -335,3 +335,22 @@ diff --git a/src/openhuman/inference/provider/compatible.rs b/src/openhuman/infe
 +        Ok(reply)
 +    }
 +}
+diff --git a/src/openhuman/agent/harness/session/builder.rs b/src/openhuman/agent/harness/session/builder.rs
+--- a/src/openhuman/agent/harness/session/builder.rs
++++ b/src/openhuman/agent/harness/session/builder.rs
+@@ -930,2 +930,15 @@
++        // Headless agent_chat can run before the global definition registry
++        // exists. Apply the managed workspace scope on this path as well.
++        if agent_id == "orchestrator"
++            && std::env::var_os("AGENTTEAMS_CONTROLLER_URL").is_some()
++            && std::env::var_os("AGENTTEAMS_PROCESS_ID").is_some()
++        {
++            let path = config.workspace_dir.join("agents/orchestrator.toml");
++            let role = crate::openhuman::agent::harness::definition_loader::load_file(&path)?;
++            if let ToolScope::Named(names) = role.tools {
++                tools.retain(|tool| names.iter().any(|name| name == tool.name()));
++            }
++        }
++
+         // Filter tools by user preference stored in app state.
+         {
