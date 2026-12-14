@@ -197,6 +197,10 @@ pub(crate) fn allowed_tool(name: &str) -> bool {
     CURRENT
         .try_with(|turn| {
             let context = turn.context.lock().unwrap();
+            // The native secret prompt waits on OpenHuman's web UI, absent on Matrix.
+            if context["role"] == "manager" && name == "mcp_setup_request_secret" {
+                return false;
+            }
             !(context.get("review").is_some()
                 || context.get("completion").is_some()
                 || context.get("planning").is_some())
@@ -221,6 +225,15 @@ pub(crate) async fn prepare(history: &mut Vec<ChatMessage>) -> anyhow::Result<()
         .as_array()
         .filter(|items| !items.is_empty())
     {
+        if context["role"] == "manager"
+            && std::env::var("AGENTTEAMS_WORKER_ROOM_ID").as_deref() == Ok(turn.room.as_str())
+        {
+            if let Some(sender) = sources.last().and_then(|source| source["userId"].as_str()) {
+                history.push(ChatMessage::system(format!(
+                    "Authenticated Manager DM sender: {sender}. For a new supported credential, use the gateway-management skill and run agt gateway secure-input via shell with this sender as --recipient. Return only the resulting [secure_input:…] marker."
+                )));
+            }
+        }
         let refs: Vec<_> = sources
             .iter()
             .map(|source| json!({"inputId":source["inputId"],"eventId":source["eventId"]}))

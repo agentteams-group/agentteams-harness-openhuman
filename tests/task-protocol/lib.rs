@@ -274,14 +274,30 @@ except Exception as error:
         assert_eq!(super::task_recovery::RETIRED.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         std::env::set_var("AGENTTEAMS_AGENT_ROLE", "manager");
+        std::env::set_var("AGENTTEAMS_WORKER_ROOM_ID", "!room:test");
         let msg = ChannelMessage {
             id: "$first".into(),
             reply_target: "!room:test".into(),
             sender: "@human:test".into(),
         };
+        let group = ChannelMessage {
+            id: "$group".into(),
+            reply_target: "!other:test".into(),
+            sender: "@other:test".into(),
+        };
+        native::scope(&group, "manager-group-session", async {
+            let mut history = vec![];
+            native::prepare(&mut history).await.unwrap();
+            assert!(!history.iter().any(|message| message.content.contains("agt gateway secure-input")));
+        }).await.unwrap();
         native::scope(&msg,"manager-native-session",async {
+            assert!(!native::allowed_tool("mcp_setup_request_secret"));
+            assert!(native::allowed_tool("shell"));
+            assert!(native::allowed_tool("mcp_call_tool"));
             let mut history=vec![];
             native::prepare(&mut history).await.unwrap();
+            assert!(history.iter().any(|message| message.content.contains("agt gateway secure-input")
+                && message.content.contains("@human:test")));
             assert!(history.iter().any(|message|message.content.contains("Own delivered result 9e27")));
             let refs=history.iter().find_map(|message|message.content.strip_prefix("[Task input references]\n")).unwrap();
             let input_id=serde_json::from_str::<serde_json::Value>(refs).unwrap()[0]["inputId"].clone();
