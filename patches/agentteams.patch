@@ -603,7 +603,11 @@ index f130ce3..9f24084 100644
              observer
                  .on_assistant(
                      &final_out,
-@@ -572,6 +635,13 @@ pub(crate) async fn run_turn_engine(
+@@ -569,9 +632,17 @@ pub(crate) async fn run_turn_engine(
+             let progress_call_id = call
+                 .id
+                 .clone()
++                .filter(|id| !id.trim().is_empty())
                  .unwrap_or_else(|| format!("loop-{iteration}-{call_idx}-{}", call.name));
  
              // Full per-call lifecycle is owned by the ToolSource.
@@ -617,7 +621,7 @@ index f130ce3..9f24084 100644
              let outcome = tools
                  .execute_call(call, iteration, progress, &progress_call_id)
                  .await;
-@@ -661,6 +731,8 @@ pub(crate) async fn run_turn_engine(
+@@ -661,6 +732,8 @@ pub(crate) async fn run_turn_engine(
          }
  
          observer.after_iteration(history, iteration);
