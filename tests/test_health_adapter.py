@@ -59,6 +59,13 @@ class HealthContractTests(unittest.TestCase):
             'TEAMHARNESS_RUNTIME_CONFIG':str(self.home / 'runtime/runtime.yaml'),'OPENCLAW_CONFIG_PATH':str(self.native),
             'TEST_MEMBER_KEY':'fixture-key','CODEX_AUTH_MODE':'gateway','QODER_MODEL_ROUTE':'gateway'}))
 
+    def test_gpt_chat_uses_supported_completion_limit(self):
+        base, key, _, wire = adapter.configuration()
+        adapter.check((base, key, "route/gpt-6.3-astra", wire))
+        payload = self.server.requests[0][2]
+        self.assertEqual(payload.get("max_completion_tokens"), 256)
+        self.assertNotIn("max_tokens", payload)
+
     def test_effective_binding_and_native_wire_are_used_without_agent_execution(self):
         result = adapter.check(adapter.configuration())
         self.assertEqual(result, {'status':'ok','reason':'ok'})

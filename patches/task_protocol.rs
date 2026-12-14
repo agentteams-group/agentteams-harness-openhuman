@@ -40,9 +40,9 @@ pub(crate) fn register(event: &str, mut meta: Value) {
     notifications.insert(event.to_owned(), meta);
 }
 
-pub(crate) fn assistant_notification(event: &str) -> bool {
+pub(crate) fn notification_is(event: &str, kind: &str) -> bool {
     NOTIFICATIONS.lock().unwrap().get(event)
-        .is_some_and(|meta| meta["teamharness_coordination"]["kind"] == "assistant_digest")
+        .is_some_and(|meta| meta["teamharness_coordination"]["kind"] == kind)
 }
 
 /// A scan may recover the same source after its verified Matrix packet arrived.
@@ -189,6 +189,28 @@ pub(crate) async fn scope<F: Future>(
         .await)
 }
 
+pub(crate) async fn scope_reply(
+    msg: &ChannelMessage,
+    session: &str,
+    future: impl Future<Output = anyhow::Result<String>>,
+) -> anyhow::Result<String> {
+    scope(msg, session, async {
+        let answer = future.await?;
+        if matches!(answer.trim(), "" | "NO_REPLY") {
+            let control = CURRENT.with(|turn| turn.coordination.clone());
+            if control["kind"] == "main_task_ready" {
+                // A valid completion may intentionally have no public text.
+                if completed().is_none() {
+                    bridge(json!({"operation":"admit_event","action":"retry",
+                        "eventId":control["id"],"nativeEventId":msg.id})).await?;
+                }
+                return Ok(String::new());
+            }
+        }
+        Ok(answer)
+    }).await?
+}
+
 pub(crate) fn suppress_progress() -> bool {
     CURRENT.try_with(|turn| turn.coordination["kind"] == "assistant_digest").unwrap_or(false)
 }
@@ -234,14 +256,19 @@ pub(crate) async fn prepare(history: &mut Vec<ChatMessage>) -> anyhow::Result<()
                 )));
             }
         }
-        let refs: Vec<_> = sources
-            .iter()
-            .map(|source| json!({"inputId":source["inputId"],"eventId":source["eventId"]}))
-            .collect();
-        history.push(ChatMessage::system(format!(
-            "[Task input references]\n{}",
-            json!(refs)
-        )));
+        if matches!(context["role"].as_str(), Some("manager" | "leader" | "team_leader")) {
+            if sources.len() == 1 {
+                history.push(ChatMessage::system(
+                    "For task create, the framework binds this message automatically. Omit inputId and relatedInputIds. Never reuse earlier turns' references.".to_owned(),
+                ));
+            } else {
+                let refs: Vec<_> = sources
+                    .iter()
+                    .map(|source| json!({"inputId":source["inputId"],"eventId":source["eventId"]}))
+                    .collect();
+                history.push(ChatMessage::system(format!("[Task input references]\n{}", json!(refs))));
+            }
+        }
     }
     if let Some(facts) = context["delivery"]["facts"]
         .as_array()
