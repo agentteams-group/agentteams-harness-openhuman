@@ -344,7 +344,9 @@ pub(crate) async fn start(id: &str, name: &str, arguments: &Value) -> Option<Cal
     let mut block = json!({"type":"tool_call","tool_call_id":id,"tool_name":name,
         "arguments":bounded(arguments),"status":"running","started_at":now()});
     if name == "spawn_worker_thread" || name == "spawn_subagent" || name.starts_with("delegate_") {
-        let agent = arguments["agent_id"].as_str().or_else(|| name.strip_prefix("delegate_"));
+        let agent = arguments["agent_id"].as_str()
+            .or_else(|| arguments["archetype"].as_str())
+            .or_else(|| name.strip_prefix("delegate_"));
         let title = ["task_title", "task", "prompt"].into_iter()
             .find_map(|key| arguments[key].as_str().filter(|text| !text.trim().is_empty()));
         let target = [agent, title].into_iter().flatten()
