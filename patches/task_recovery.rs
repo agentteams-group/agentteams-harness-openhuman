@@ -177,9 +177,61 @@ fn home() -> PathBuf {
         .expect("Worker home is required")
 }
 
+// Each in-flight call owns its pipe. Never hold the pool lock over I/O or
+// reuse a child after cancellation, timeout, EOF or a broken response frame.
+static IDLE_MATRIX_RPC: Mutex<Vec<tokio::process::Child>> = Mutex::new(Vec::new());
+
+async fn matrix_rpc(request: &Value) -> Result<Value, &'static str> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let idle = IDLE_MATRIX_RPC.lock().unwrap().pop();
+    let mut child = match idle {
+        Some(child) => child,
+        None => tokio::process::Command::new("python3")
+            .args(["/opt/agentteams/scripts/lib/task_recovery_rpc.py", "--matrix-stream"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| "unavailable")?,
+    };
+    let mut line = request.to_string();
+    line.push('\n');
+    child.stdin.as_mut().ok_or("unavailable")?.write_all(line.as_bytes())
+        .await.map_err(|_| "unavailable")?;
+    let stdout = child.stdout.as_mut().ok_or("unavailable")?;
+    let mut response = Vec::new();
+    BufReader::new(stdout).take(2 * 1024 * 1024 + 1).read_until(b'\n', &mut response)
+        .await.map_err(|_| "unavailable")?;
+    if !response.ends_with(b"\n") || response.len() > 2 * 1024 * 1024 {
+        return Err("unavailable");
+    }
+    let output: Value = serde_json::from_slice(&response).map_err(|_| "unavailable")?;
+    let mut idle = IDLE_MATRIX_RPC.lock().unwrap();
+    if idle.len() < 4 {
+        idle.push(child);
+    }
+    Ok(output)
+}
+
 pub(crate) async fn rpc(mut request: Value) -> Result<Value, &'static str> {
     request["device_delivery"] = json!(true);
     request["runtime"] = json!("openhuman");
+    let output = if request["action"].as_str().is_some_and(|name| name.starts_with("matrix.")) {
+        tokio::time::timeout(Duration::from_secs(20), matrix_rpc(&request))
+            .await.map_err(|_| "unavailable")??
+    } else {
+        single_rpc(&request).await?
+    };
+    match output.get("error").and_then(Value::as_str) {
+        Some("conflict") => Err("conflict"),
+        Some(_) => Err("unavailable"),
+        None => output.get("value").cloned().ok_or("unavailable"),
+    }
+}
+
+async fn single_rpc(request: &Value) -> Result<Value, &'static str> {
     let mut child = tokio::process::Command::new("python3")
         .arg("/opt/agentteams/scripts/lib/task_recovery_rpc.py")
         .stdin(Stdio::piped())
@@ -202,12 +254,10 @@ pub(crate) async fn rpc(mut request: Value) -> Result<Value, &'static str> {
         return Err("unavailable");
     }
     let output: Value = serde_json::from_slice(&result.stdout).map_err(|_| "unavailable")?;
-    match output.get("error").and_then(Value::as_str) {
-        Some("conflict") => Err("conflict"),
-        Some(_) => Err("unavailable"),
-        None if result.status.success() => output.get("value").cloned().ok_or("unavailable"),
-        None => Err("unavailable"),
+    if !result.status.success() && output.get("error").is_none() {
+        return Err("unavailable");
     }
+    Ok(output)
 }
 
 fn task_source_ids(id: &str) -> Vec<String> {
@@ -875,31 +925,55 @@ async fn room_context(client: &Client, record: &Value, history: bool) -> Result<
     } else {
         page.events_before
     };
+    let mut candidates = Vec::new();
     for item in previous.iter().rev() {
         let raw: Value =
             serde_json::from_str(item.raw().json().get()).map_err(|_| "invalid history")?;
-        if raw["type"] != "m.room.message" {
+        let Some(prior) = raw["event_id"].as_str() else { continue };
+        if raw["type"] != "m.room.message" || prior == id.as_str()
+            || raw["content"]["org.agentteams.progress_only"] == true
+        {
             continue;
         }
-        let Some(prior) = raw["event_id"].as_str() else {
-            continue;
-        };
-        if prior == id.as_str() {
-            continue;
-        }
-        let key = digest(&json!([room_id.as_str(), prior]));
-        let accepted = rpc(json!({"action":"matrix.input","event_key":key})).await?;
-        if let Some(message) = prior_room_message(room_id.as_str(), &raw, &accepted)? {
-            history.push(message);
-        }
+        candidates.push((digest(&json!([room_id.as_str(), prior])), raw));
     }
     let reply_to = original
         .pointer("/content/m.relates_to/m.in_reply_to/event_id")
         .and_then(Value::as_str);
-    if let Some(parent) = reply_to.filter(|p| !history.iter().any(|e| e["event_id"] == *p)) {
+    let mut keys: Vec<_> = candidates.iter().map(|(key, _)| key.clone()).collect();
+    if let Some(parent) = reply_to {
         let key = digest(&json!([room_id.as_str(), parent]));
-        let accepted = rpc(json!({"action":"matrix.input","event_key":key})).await?;
-        if business_history_input(&accepted) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let mut records = HashMap::new();
+    for batch in keys.chunks(10) {
+        match rpc(json!({"action":"matrix.inputs","keys":batch})).await {
+            Ok(rows) => {
+                for key in batch {
+                    let row = rows.get(key.as_str()).ok_or("incomplete history batch")?;
+                    records.insert(key.clone(), row.clone());
+                }
+            }
+            // A large batch can exceed the bridge output limit.
+            Err("unavailable") => {
+                for key in batch {
+                    let row = rpc(json!({"action":"matrix.input","event_key":key})).await?;
+                    records.insert(key.clone(), row);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    for (key, raw) in candidates {
+        if let Some(message) = prior_room_message(room_id.as_str(), &raw, &records[&key])? {
+            history.push(message);
+        }
+    }
+    if let Some(parent) = reply_to.filter(|p| !history.iter().any(|e| e["event_id"] == *p)) {
+        let accepted = &records[&digest(&json!([room_id.as_str(), parent]))];
+        if business_history_input(accepted) {
             history.insert(0,json!({"event_id":parent,"sender":accepted["input"]["sender"],"body":accepted["input"]["content"]["body"]}));
         }
     }
