@@ -1529,8 +1529,9 @@ mod tests {
 
         // A checkpoint/config change invalidates opaque history, not accepted
         // business requirements. Old control/tool frames must stay discarded.
-        let server = MockServer::start().await;
-        unsafe { std::env::set_var("AGENTTEAMS_CONTROLLER_URL", server.uri()); }
+        // A reused Matrix helper inherits the controller URL at process start.
+        // Change the verified mock routes without changing its endpoint.
+        server.reset().await;
         let scope = json!(["team","T"]);
         let cache_path = directory.path().join("runtime/openhuman-task-sessions")
             .join(format!("{}.json",digest(&scope)));
@@ -1566,6 +1567,7 @@ mod tests {
             recovered.scope.clone(),"current-checkpoint",true).await.unwrap();
         assert!(delivered.restored.is_empty(),"delivery must not recover model inputs");
         server.verify().await;
+        IDLE_MATRIX_RPC.lock().unwrap().clear();
         for (name, value) in names.iter().zip(previous) {
             unsafe { if let Some(value) = value { std::env::set_var(name, value); }
                      else { std::env::remove_var(name); } }
