@@ -881,11 +881,11 @@ index 0000000..baa0667
 +    }
 +}
 +
-+pub(crate) async fn scope<T>(
++pub(crate) async fn scope(
 +    context: Arc<Context>,
 +    thread: String,
-+    turn: impl std::future::Future<Output = T>,
-+) -> T {
++    turn: impl std::future::Future<Output = anyhow::Result<String>>,
++) -> anyhow::Result<String> {
 +    let _surface = crate::core::event_bus::subscribe_global(Arc::new(Surface {
 +        context: context.clone(),
 +        thread: thread.clone(),

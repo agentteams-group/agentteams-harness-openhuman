@@ -142,11 +142,17 @@ impl Display {
         Ok(event)
     }
     async fn end(&self, kind: &str) {
+        let title = match kind {
+            "completed" => "已完成",
+            "quiet" => "已处理",
+            "cancelled" => "已停止",
+            _ => "执行失败",
+        };
         let segment = self.supplement.lock().unwrap().clone();
         if self.published.load(Ordering::Acquire) {
             if let Err(error) = self
                 .send(
-                    json!({"type":"error","kind":kind,"title":if kind == "quiet" { "已处理" } else { "执行已中断" }}),
+                    json!({"type":"end","kind":kind,"title":title}),
                     None,
                     segment.as_deref(),
                 )
@@ -171,7 +177,10 @@ impl Drop for CloseOnDrop {
         }
     }
 }
-pub(crate) async fn scope<F: Future>(run_id: String, future: F) -> F::Output {
+pub(crate) async fn scope(
+    run_id: String,
+    future: impl Future<Output = anyhow::Result<String>>,
+) -> anyhow::Result<String> {
     if super::task_recovery::quiet_leader_intake() {
         return future.await;
     }
@@ -196,7 +205,12 @@ pub(crate) async fn scope<F: Future>(run_id: String, future: F) -> F::Output {
     };
     let result = DISPLAY.scope(display.clone(), future).await;
     if !display.phase_complete.load(Ordering::Acquire) {
-        display.end("quiet").await;
+        let kind = match &result {
+            Err(_) => "failed",
+            Ok(text) if matches!(text.trim(), "" | "NO_REPLY") => "quiet",
+            Ok(_) => "completed",
+        };
+        display.end(kind).await;
     }
     closing.finished = true;
     result
@@ -383,8 +397,24 @@ mod tests {
             assert_eq!(run_id().as_deref(), Some("test-run"));
             thinking(Some("核对文件")).await;
             phase_completed();
-        })).await;
+            Ok(String::new())
+        })).await.unwrap();
         assert_eq!(channel.sent.lock().unwrap().len(), 1);
+    }
+    #[tokio::test]
+    async fn no_reply_and_failed_turns_have_distinct_endings() {
+        for (result, kind) in [(Ok("NO_REPLY".into()), "quiet"), (Err(anyhow::anyhow!("failed")), "failed")] {
+            let channel = Arc::new(Matrix::default());
+            let context = Arc::new(Context { channel: channel.clone(), room: "!own".into(), sender: "@human".into() });
+            let actual = crate::openhuman::approval::matrix::CONTEXT.scope(context, scope("test".into(), async {
+                thinking(Some("检查")).await;
+                result
+            })).await;
+            assert_eq!(actual.is_err(), kind == "failed");
+            let rows = channel.sent.lock().unwrap();
+            assert_eq!(rows[1]["org.agentteams.run"]["blocks"][0]["type"], "end");
+            assert_eq!(rows[1]["org.agentteams.run"]["blocks"][0]["kind"], kind);
+        }
     }
     #[tokio::test]
     async fn matrix_reasoning_previews_once_then_replaces_the_same_event() {
@@ -399,11 +429,14 @@ mod tests {
             handle.await.unwrap();
             assert_eq!(channel.sent.lock().unwrap().len(), 1);
             thinking(Some("complete")).await;
-        })).await;
+            Ok("完成回复".into())
+        })).await.unwrap();
         let rows = channel.sent.lock().unwrap();
         assert_eq!(rows[0]["org.agentteams.run"]["blocks"][0]["isStreaming"], true);
         assert_eq!(rows[1]["m.relates_to"]["event_id"], "$1");
         assert_eq!(rows[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]["content"], "complete");
+        assert_eq!(rows[2]["org.agentteams.run"]["blocks"][0],
+                   json!({"type":"end", "kind":"completed", "title":"已完成"}));
     }
     #[derive(Default)]
     struct Matrix {
@@ -483,7 +516,7 @@ mod tests {
         assert_eq!(block(4)["result"], "<html>ok</html>");
         assert_eq!(rows[3]["m.relates_to"]["event_id"], "$3");
         assert_eq!(rows[4]["m.relates_to"]["event_id"], "$2");
-        assert_eq!(block(5)["kind"], "quiet");
+        assert_eq!(block(5), json!({"type":"end", "kind":"quiet", "title":"已处理"}));
         assert!(rows
             .iter()
             .enumerate()
@@ -504,7 +537,7 @@ mod tests {
             context,
             scope("cancelled-run".into(), async {
                 start("one", "read", &json!({"path":"calc.py"})).await;
-                std::future::pending::<()>().await;
+                std::future::pending().await
             }),
         );
         assert!(
