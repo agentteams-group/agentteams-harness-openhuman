@@ -162,6 +162,7 @@ async fn advance_gap(
     }
     let mut options = MessagesOptions::backward();
     options.from = Some(from.to_owned());
+    options.filter.not_types.push("com.agentteams.session_receipt".into());
     options.limit = (remaining as u32).into();
     let native = client.get_room(room).filter(|r| r.state() == RoomState::Joined)
         .ok_or("joined room unavailable")?;
@@ -450,13 +451,19 @@ where
     // Each accepted input has its own storage key. Keep RPC response sizes
     // bounded when a Worker has accumulated many events while stopped.
     let mut records = Vec::new();
-    for key in snapshot["state"]["pending"]
-        .as_array()
-        .ok_or("missing pending inputs")?
-    {
-        match rpc(json!({"action":"matrix.input","event_key":key,"dispatch":true})).await {
-            Ok(record) => records.push(record),
-            Err(error) => tracing::warn!("Retained Matrix input remains pending: {error}"),
+    let keys = snapshot["state"]["pending"].as_array().ok_or("missing pending inputs")?;
+    for chunk in keys.chunks(10) {
+        let batch = json!({"state":{"pending":chunk}});
+        if let Ok(Value::Array(items)) = rpc(json!({"action":"matrix.pending","snapshot":batch})).await {
+            records.extend(items);
+            continue;
+        }
+        // Oversized or unavailable rows must not prevent unrelated inputs from dispatching.
+        for key in chunk {
+            match rpc(json!({"action":"matrix.input","event_key":key,"dispatch":true})).await {
+                Ok(record) => records.push(record),
+                Err(error) => tracing::warn!("Retained Matrix input remains pending: {error}"),
+            }
         }
     }
     for intent in ["task_notification", "message"] {
