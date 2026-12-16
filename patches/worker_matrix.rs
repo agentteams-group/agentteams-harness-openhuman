@@ -223,6 +223,16 @@ fn history_blocking(room: &Value, record: &Value) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_active_gaps_need_a_fresh_snapshot() {
+        let room = json!({"gaps":["spent","edge","absent","active","timed"],
+            "backfill":{"spent":{"from_token":"a","degraded":"budget"},
+                        "edge":{"from_token":"b","boundary":true},
+                        "active":{"from_token":"c"},
+                        "timed":{"from_token":"d","degraded":"timeout"}}});
+        assert_eq!(active_gaps(&room).collect::<Vec<_>>(), vec!["active"]);
+    }
+
     #[tokio::test]
     async fn blocked_dispatch_does_not_backpressure_the_next_inbox_batch() {
         let (wake, notifications) = mpsc::channel(1);
@@ -414,6 +424,12 @@ mod tests {
     }
 }
 
+// Exclude terminal gaps before advance_gap spawns a Python RPC for a fresh snapshot.
+fn active_gaps(room: &Value) -> impl Iterator<Item = &str> {
+    room["gaps"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .filter(move |id| !gap_incomplete(&room["backfill"][*id]))
+}
+
 async fn recover<F, Fut>(
     channel: &MatrixChannel,
     client: &MatrixSdkClient,
@@ -432,13 +448,11 @@ where
         .ok_or("missing rooms")?
     {
         let room_id: OwnedRoomId = id.as_str().try_into().map_err(|_| "invalid room ID")?;
-        if let Some(gaps) = room["gaps"].as_array() {
-            for gap in gaps.iter().filter_map(Value::as_str) {
-                if let Err(error) =
-                    advance_gap(channel, client, target, account, &room_id, gap, inbox_commit).await
-                {
-                    tracing::warn!("Matrix history remains pending in {id}: {error}");
-                }
+        for gap in active_gaps(room) {
+            if let Err(error) =
+                advance_gap(channel, client, target, account, &room_id, gap, inbox_commit).await
+            {
+                tracing::warn!("Matrix history remains pending in {id}: {error}");
             }
         }
     }
