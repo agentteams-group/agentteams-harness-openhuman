@@ -45,7 +45,7 @@ pub(super) async fn admit(
         return Ok(());
     }
     // The shared group transport checks the room and the authorized controllers.
-    admit_message(client, &record, key, tx, body, || {
+    let result = admit_message(client, &record, key, tx, body, || {
         if leader_intake {
             return;
         }
@@ -58,7 +58,11 @@ pub(super) async fn admit(
             run.group.enabled.store(!direct, std::sync::atomic::Ordering::Release);
         }
     })
-    .await
+    .await;
+    if result.is_err() {
+        let _ = rpc(json!({"action":"matrix.message.recovery_failed","event_key":key})).await;
+    }
+    result
 }
 
 fn classify(
