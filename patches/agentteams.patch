@@ -798,7 +798,7 @@ new file mode 100644
 index 0000000..baa0667
 --- /dev/null
 +++ b/src/openhuman/approval/matrix.rs
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,338 @@
 +//! Request-bound Matrix approvals for channel turns.
 +use super::{ApprovalChatContext, ApprovalDecision, ApprovalGate, APPROVAL_CHAT_CONTEXT};
 +use crate::openhuman::channels::traits::Channel;
@@ -1057,20 +1057,24 @@ index 0000000..baa0667
 +                reply_target: "!native-approval".into(),
 +                message_id: "$request".into(),
 +            };
-+            let outcome = tokio::time::timeout(
++            tokio::time::timeout(
 +                std::time::Duration::from_secs(5),
 +                turn_origin::with_origin(
 +                    origin,
 +                    scope(
 +                        context,
 +                        "matrix-native-approval".into(),
-+                        gate.intercept(name, "native test approval", serde_json::json!({})),
++                        async {
++                            let outcome = gate.intercept(name, "native test approval", serde_json::json!({})).await;
++                            assert_eq!(matches!(outcome, super::super::GateOutcome::Allow), allowed);
++                            Ok(String::new())
++                        },
 +                    ),
 +                ),
 +            )
 +            .await
++            .unwrap()
 +            .unwrap();
-+            assert_eq!(matches!(outcome, super::super::GateOutcome::Allow), allowed);
 +        }
 +    }
 +
