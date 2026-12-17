@@ -341,8 +341,22 @@ pub(crate) async fn start(id: &str, name: &str, arguments: &Value) -> Option<Cal
         return None;
     }
     let display = DISPLAY.try_with(Arc::clone).ok()?;
-    let block = json!({"type":"tool_call","tool_call_id":id,"tool_name":name,
+    let mut block = json!({"type":"tool_call","tool_call_id":id,"tool_name":name,
         "arguments":bounded(arguments),"status":"running","started_at":now()});
+    if name == "spawn_worker_thread" || name == "spawn_subagent" || name.starts_with("delegate_") {
+        let agent = arguments["agent_id"].as_str()
+            .or_else(|| arguments["archetype"].as_str())
+            .or_else(|| name.strip_prefix("delegate_"));
+        let title = ["task_title", "task", "prompt"].into_iter()
+            .find_map(|key| arguments[key].as_str().filter(|text| !text.trim().is_empty()));
+        let target = [agent, title].into_iter().flatten()
+            .filter_map(|text| text.trim().lines().next())
+            .collect::<Vec<_>>().join(" · ");
+        block["subagent_action"] = json!("spawn_agent");
+        if let Some(text) = safe(&json!(target)).as_str() {
+            block["subagent_target"] = json!(text.chars().take(160).collect::<String>());
+        }
+    }
     let segment = display.supplement.lock().unwrap().clone();
     match display.send(block.clone(), None, segment.as_deref()).await {
         Ok(event) => Some(Call {
@@ -459,6 +473,26 @@ mod tests {
             rows.push(content);
             Ok(format!("${}", rows.len()))
         }
+    }
+    #[tokio::test]
+    async fn native_subagent_keeps_registered_name_and_short_task_title() {
+        let channel = Arc::new(Matrix::default());
+        let context = Arc::new(Context {
+            channel: channel.clone(), room: "!own".into(), sender: "@human".into(),
+        });
+        crate::openhuman::approval::matrix::CONTEXT.scope(context, scope("test-run".into(), async {
+            let call = start("child", "spawn_worker_thread", &json!({
+                "agent_id":"researcher", "task_title":"扫描目录", "prompt":"较长任务说明"
+            })).await;
+            finish(call, "accepted", true).await;
+            Ok("已发起".into())
+        })).await.unwrap();
+        let rows = channel.sent.lock().unwrap();
+        let block = &rows[0]["org.agentteams.run"]["blocks"][0];
+        assert_eq!(block["subagent_action"], "spawn_agent");
+        assert_eq!(block["subagent_target"], "researcher · 扫描目录");
+        assert_eq!(rows[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]["subagent_target"],
+                   block["subagent_target"]);
     }
     #[tokio::test]
     async fn native_progress_keeps_ids_inputs_outputs_and_failure_independent_of_model_context() {
