@@ -37,7 +37,7 @@
 +    if !child {
 +        crate::openhuman::channels::task_protocol::prepare(history).await?;
 +    }
- 
+
      let mut context_guard = context_window_for_model(model)
          .map(ContextGuard::with_context_window)
 @@ -121,7 +125,7 @@
@@ -51,7 +51,7 @@
                  history.push(ChatMessage::assistant(result.clone()));
 @@ -274,7 +278,9 @@
          }
- 
+
          #[cfg(feature = "channel-matrix")]
 -        {
 +        if child {
@@ -71,13 +71,13 @@
          };
 @@ -509,7 +515,9 @@
          };
- 
+
          #[cfg(feature = "channel-matrix")]
 -        crate::openhuman::channels::task_progress::thinking(reasoning_content.as_deref()).await;
 +        if !child {
 +            crate::openhuman::channels::task_progress::thinking(reasoning_content.as_deref()).await;
 +        }
- 
+
          if tool_calls.is_empty() {
              #[cfg(feature = "channel-matrix")]
 @@ -564,7 +572,9 @@
