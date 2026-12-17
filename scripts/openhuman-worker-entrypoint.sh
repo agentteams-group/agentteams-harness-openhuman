@@ -217,6 +217,22 @@ fi
 BRIDGE_LLM_API_KEY="${BRIDGE_LLM_API_KEY:-${AGENTTEAMS_WORKER_GATEWAY_KEY:-}}"
 BRIDGE_LLM_PRIMARY="${BRIDGE_LLM_PRIMARY:-${AGENTTEAMS_DEFAULT_MODEL:-qwen-plus}}"
 
+# The runtime compatibility projection may contain only the selected model ID.
+# Match its window against the original gateway catalog when available.
+if command -v jq >/dev/null 2>&1; then
+    for CONTEXT_CONFIG in "${OPENCLAW_JSON}" "${WORKSPACE}/openclaw.json"; do
+        [ -f "${CONTEXT_CONFIG}" ] || continue
+        if CONTEXT_WINDOW=$(jq -er --arg model "${BRIDGE_LLM_PRIMARY}" '
+            first(.models.providers["agentteams-gateway"].models[]?
+                | select(.id == $model) | .contextWindow
+                | select(type == "number" and . > 0 and . == floor))
+        ' "${CONTEXT_CONFIG}"); then
+            export AGENTTEAMS_MODEL_CONTEXT_WINDOW="${BRIDGE_LLM_PRIMARY} ${CONTEXT_WINDOW}"
+            break
+        fi
+    done
+fi
+
 # If bridge didn't yield allowed users, fall back to MATRIX_ALLOWED_USERS env var.
 if [ ! -f "${WORKSPACE}/runtime/runtime.yaml" ] && [ -z "${BRIDGE_ALLOWED_USERS:-}" ] && [ -n "${MATRIX_ALLOWED_USERS:-}" ]; then
     BRIDGE_ALLOWED_USERS=$(echo "${MATRIX_ALLOWED_USERS}" | tr ',' '\n')

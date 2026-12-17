@@ -81,6 +81,31 @@ pub(crate) fn record_context(room: &str, sample: Option<(u64, u64)>) {
     }
 }
 
+pub(crate) fn configured_context_window(model: &str, specification: &str) -> Option<u64> {
+    let (configured_model, window) = specification.rsplit_once(' ')?;
+    if configured_model != model || model.is_empty() {
+        return None;
+    }
+    window.parse::<u64>().ok().filter(|window| *window > 0)
+}
+
+#[test]
+fn configured_window_applies_only_to_the_exact_model() {
+    assert_eq!(
+        configured_context_window("custom/model", "custom/model 260000"),
+        Some(260000)
+    );
+    assert_eq!(
+        configured_context_window("other/model", "custom/model 260000"),
+        None
+    );
+    assert_eq!(
+        configured_context_window("custom/model", "custom/model 0"),
+        None
+    );
+    assert_eq!(configured_context_window("custom/model", ""), None);
+}
+
 fn save_sample(dir: &Path, room: &str, sample: Option<(u64, u64)>) -> std::io::Result<()> {
     let key = format!("{:x}", Sha256::digest(room.as_bytes()));
     let path = dir.join(key);
