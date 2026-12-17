@@ -24,6 +24,35 @@ static MATRIX_INBOX_READY: Notify = Notify::const_new();
 static WAKE: Notify = Notify::const_new();
 
 tokio::task_local! { pub(crate) static TASK_RUN: Arc<Run>; }
+tokio::task_local! { pub(crate) static CHILD_OPERATION: String; }
+
+fn owns_child_operation(value: &Value, message: bool, id: &str) -> bool {
+    let entry = if message { value } else { &value["task"] };
+    let execution = &entry["execution"];
+    let op = &execution["checkpoint"]["operation"];
+    let current = if message { entry["recovery"] == "verify" } else { execution["state"] == "active" };
+    current && execution["runtime"] == "openhuman" && op["state"] == "started" && op["id"] == id
+}
+
+#[test]
+fn child_requests_require_the_same_pending_operation() {
+    let mut entry = json!({"recovery":"verify","execution":{"runtime":"openhuman","state":"active",
+        "checkpoint":{"operation":{"state":"started","id":"one"}}}});
+    assert!(owns_child_operation(&entry, true, "one"));
+    assert!(owns_child_operation(&json!({"task":entry}), false, "one"));
+    assert!(!owns_child_operation(&entry, true, "two"));
+    entry["execution"]["checkpoint"]["operation"]["state"] = json!("verified");
+    assert!(!owns_child_operation(&entry, true, "one"));
+}
+
+pub(crate) async fn check_child_operation() -> anyhow::Result<()> {
+    let run = TASK_RUN.try_with(Arc::clone)?;
+    let id = CHILD_OPERATION.try_with(Clone::clone)?;
+    let owned = run.call("current", "matrix.message.owned", json!({})).await.map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(!run.cancel.is_cancelled() && owns_child_operation(&owned, run.message(), &id),
+        "Parent no longer owns this child operation");
+    Ok(())
+}
 
 pub(crate) async fn check_authority(for_tool: bool) -> anyhow::Result<Value> {
     if let Ok(run) = TASK_RUN.try_with(Arc::clone) {

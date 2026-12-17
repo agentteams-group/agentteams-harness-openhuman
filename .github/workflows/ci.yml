@@ -79,6 +79,7 @@ jobs:
           git -C native apply "$GITHUB_WORKSPACE/patches/prompt-shell.patch"
           git -C native apply "$GITHUB_WORKSPACE/patches/worker-runtime-hot-reload.patch"
           git -C native apply "$GITHUB_WORKSPACE/patches/matrix-media.patch"
+          git -C native apply "$GITHUB_WORKSPACE/patches/matrix-child.patch"
       - name: Verify native Matrix controls and tool cleanup
         working-directory: native
         run: |
@@ -90,6 +91,7 @@ jobs:
           cargo test --locked --lib --no-default-features --features channel-matrix manager_reads_live_matrix_allowlist_from_worker_home
           cargo test --locked --lib --no-default-features --features channel-matrix worker_sync::tests
           cargo test --locked --lib --no-default-features --features channel-matrix channels::task_recovery::tests
+          cargo test --locked --lib --no-default-features --features channel-matrix child_requests_require_the_same_pending_operation
           cargo test --locked --lib --no-default-features --features channel-matrix channels::session_receipts::tests
           cargo test --locked --lib --no-default-features --features channel-matrix channels::matrix_direct::tests
           cargo test --locked --lib --no-default-features --features channel-matrix approval::matrix::tests

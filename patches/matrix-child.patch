@@ -1,0 +1,121 @@
+--- a/src/openhuman/channels/runtime/dispatch.rs
++++ b/src/openhuman/channels/runtime/dispatch.rs
+@@ -1236,7 +1236,23 @@
+             });
+             matrix::scope(context, history_key.clone(), async {
+                 if std::env::var_os("AGENTTEAMS_CONTROLLER_URL").is_some() {
+-                    crate::openhuman::channels::task_protocol::scope_reply(&msg, &history_key, agent_call).await
++                    use crate::openhuman::agent::harness::{with_parent_context, ParentExecutionContext};
++                    // The channel loop has no desktop Agent session. Bind its actual
++                    // provider and room, without granting children the ambient catalog.
++                    let parent = ParentExecutionContext {
++                        session_id: history_key.clone(), session_key: history_key.clone(),
++                        session_parent_prefix: None, channel: msg.channel.clone(),
++                        provider: Arc::clone(&active_provider), model_name: route.model.clone(),
++                        temperature: ctx.temperature, workspace_dir: ctx.workspace_dir.as_ref().clone(),
++                        memory: Arc::clone(&ctx.memory), memory_context: Arc::new(None),
++                        all_tools: Arc::new(vec![]), all_tool_specs: Arc::new(vec![]),
++                        skills: Arc::new(vec![]), connected_integrations: vec![],
++                        agent_config: crate::openhuman::config::AgentConfig::default(),
++                        tool_call_format: crate::openhuman::context::prompt::ToolCallFormat::Native,
++                        on_progress: None, run_queue: None,
++                    };
++                    with_parent_context(parent,
++                        crate::openhuman::channels::task_protocol::scope_reply(&msg, &history_key, agent_call)).await
+                 } else {agent_call.await}
+             }).await
+         } else if channel_has_approval_surface(&msg.channel) {
+--- a/src/openhuman/agent/harness/engine/core.rs
++++ b/src/openhuman/agent/harness/engine/core.rs
+@@ -93,7 +93,11 @@
+     run_queue: Option<Arc<RunQueue>>,
+ ) -> Result<TurnEngineOutcome> {
+     #[cfg(feature = "channel-matrix")]
+-    crate::openhuman::channels::task_protocol::prepare(history).await?;
++    let child = crate::openhuman::channels::task_recovery::CHILD_OPERATION.try_with(|_| ()).is_ok();
++    #[cfg(feature = "channel-matrix")]
++    if !child {
++        crate::openhuman::channels::task_protocol::prepare(history).await?;
++    }
+
+     let mut context_guard = context_window_for_model(model)
+         .map(ContextGuard::with_context_window)
+@@ -121,7 +125,7 @@
+     let mut halt_reason: Option<String> = None;
+     for iteration in 0..max_iterations {
+         #[cfg(feature = "channel-matrix")]
+-        {
++        if !child {
+             crate::openhuman::channels::task_protocol::attach_pending(history).await?;
+             if let Some(result) = crate::openhuman::channels::task_protocol::completed() {
+                 history.push(ChatMessage::assistant(result.clone()));
+@@ -274,7 +278,9 @@
+         }
+
+         #[cfg(feature = "channel-matrix")]
+-        {
++        if child {
++            crate::openhuman::channels::task_recovery::check_child_operation().await?;
++        } else {
+             let owned = crate::openhuman::channels::task_recovery::check_authority(false).await?;
+             crate::openhuman::channels::task_protocol::admit(history, &owned).await?;
+         }
+@@ -346,7 +352,7 @@
+         let (delta_tx_opt, delta_forwarder) = progress.make_stream_sink((iteration + 1) as u32);
+         #[cfg(feature = "channel-matrix")]
+         let (delta_tx_opt, delta_forwarder) = match (delta_tx_opt, delta_forwarder) {
+-            (None, None) => crate::openhuman::channels::task_progress::reasoning_stream()
++            (None, None) if !child => crate::openhuman::channels::task_progress::reasoning_stream()
+                 .map_or((None, None), |(tx, handle)| (Some(tx), Some(handle))),
+             native => native,
+         };
+@@ -509,7 +515,9 @@
+         };
+
+         #[cfg(feature = "channel-matrix")]
+-        crate::openhuman::channels::task_progress::thinking(reasoning_content.as_deref()).await;
++        if !child {
++            crate::openhuman::channels::task_progress::thinking(reasoning_content.as_deref()).await;
++        }
+
+         if tool_calls.is_empty() {
+             #[cfg(feature = "channel-matrix")]
+@@ -564,7 +572,9 @@
+             }
+             history.push(ChatMessage::assistant(response_text.clone()));
+             #[cfg(feature = "channel-matrix")]
+-            crate::openhuman::channels::task_recovery::checkpoint(history).await?;
++            if !child {
++                crate::openhuman::channels::task_recovery::checkpoint(history).await?;
++            }
+             observer
+                 .on_assistant(
+                     &final_out,
+@@ -654,6 +664,8 @@
+         let mut individual_results: Vec<String> = Vec::new();
+         let mut early_exit_tool: Option<String> = None;
+         for (call_idx, call) in tool_calls.iter().enumerate() {
++            #[cfg(feature = "channel-matrix")]
++            anyhow::ensure!(!child, "Channel children may only return their answer");
+             // Stable id threaded through the start/complete pair. The fallback
+             // includes `call_idx` to stay unique when the same tool name
+             // appears multiple times in one iteration.
+--- a/src/openhuman/agent/harness/engine/tools.rs
++++ b/src/openhuman/agent/harness/engine/tools.rs
+@@ -220,7 +220,15 @@
+             opentelemetry::KeyValue::new("langfuse.observation.type", "tool"),
+         ],
+     );
+-    let outcome = tokio::time::timeout(tool_deadline, tool.execute(call.arguments.clone())).await;
++    let invoke = tokio::time::timeout(tool_deadline, tool.execute(call.arguments.clone()));
++    #[cfg(feature = "channel-matrix")]
++    let invoke = async {
++        if let ("spawn_subagent", Some(id)) = (call.name.as_str(), operation.as_ref()) {
++            return crate::openhuman::channels::task_recovery::CHILD_OPERATION.scope(id.clone(), invoke).await;
++        }
++        invoke.await
++    };
++    let outcome = invoke.await;
+     #[cfg(feature = "channel-matrix")]
+     native_tool.finish(matches!(&outcome, Ok(Ok(result)) if !result.is_error), None);
+     let definitive_response = matches!(&outcome, Ok(Ok(_)));

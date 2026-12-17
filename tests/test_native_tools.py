@@ -50,6 +50,8 @@ class NativeToolsTests(unittest.TestCase):
                 self.assertTrue(definition.exists(), 'native role definition is missing')
                 agent = tomllib.loads(definition.read_text())
                 self.assertTrue({'shell', 'file_read', 'file_write'} <= set(agent['tools']['named']))
+                self.assertIn('spawn_subagent', agent['tools']['named'])
+                self.assertNotIn('spawn_async_subagent', agent['tools']['named'])
                 self.assertIn('member.role: ' + role, (home / 'workspace/SOUL.md').read_text())
                 self.assertIn('普通会话中，你的文件工具以 ' + str(home / 'workspace'),
                               (home / 'workspace/SOUL.md').read_text())
