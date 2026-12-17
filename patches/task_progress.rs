@@ -6,7 +6,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -14,6 +14,7 @@ tokio::task_local! { static DISPLAY: Arc<Display>; }
 struct Display {
     context: Arc<Context>,
     run_id: String,
+    child_count: AtomicUsize,
     published: AtomicBool,
     phase_complete: AtomicBool,
     supplement: Mutex<Option<String>>,
@@ -194,6 +195,7 @@ pub(crate) async fn scope(
     let display = Arc::new(Display {
         context,
         run_id,
+        child_count: AtomicUsize::new(0),
         published: AtomicBool::new(false),
         phase_complete: AtomicBool::new(false),
         supplement: Mutex::new(None),
@@ -343,19 +345,26 @@ pub(crate) async fn start(id: &str, name: &str, arguments: &Value) -> Option<Cal
     let display = DISPLAY.try_with(Arc::clone).ok()?;
     let mut block = json!({"type":"tool_call","tool_call_id":id,"tool_name":name,
         "arguments":bounded(arguments),"status":"running","started_at":now()});
-    if name == "spawn_worker_thread" || name == "spawn_subagent" || name.starts_with("delegate_") {
-        let agent = arguments["agent_id"].as_str()
-            .or_else(|| arguments["archetype"].as_str())
-            .or_else(|| name.strip_prefix("delegate_"));
-        let title = ["task_title", "task", "prompt"].into_iter()
-            .find_map(|key| arguments[key].as_str().filter(|text| !text.trim().is_empty()));
-        let target = [agent, title].into_iter().flatten()
-            .filter_map(|text| text.trim().lines().next())
-            .collect::<Vec<_>>().join(" · ");
-        block["subagent_action"] = json!("spawn_agent");
-        if let Some(text) = safe(&json!(target)).as_str() {
-            block["subagent_target"] = json!(text.chars().take(160).collect::<String>());
+    if matches!(name, "spawn_worker_thread" | "spawn_subagent" | "spawn_async_subagent" | "spawn_parallel_agents")
+        || name.starts_with("delegate_")
+    {
+        let tasks = arguments["tasks"].as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(arguments));
+        let mut children = Vec::new();
+        let mut labels = Vec::new();
+        for task in tasks {
+            let number = display.child_count.fetch_add(1, Ordering::Relaxed) + 1;
+            let field = |keys: &[&str]| keys.iter().find_map(|key| task[*key].as_str()?.trim().lines().next());
+            let agent = field(&["name", "agent_id", "archetype"]).or_else(|| name.strip_prefix("delegate_"))
+                .map(str::to_owned).unwrap_or_else(|| format!("子智能体 {number}"));
+            let title = field(&["task_title", "task", "prompt"]).unwrap_or("");
+            let agent = safe(&json!(agent)).as_str().unwrap_or_default().chars().take(48).collect::<String>();
+            let title = safe(&json!(title)).as_str().unwrap_or_default().chars().take(120).collect::<String>();
+            labels.push(format!("{agent} · {title}"));
+            children.push(json!({"id":format!("child-{number}"), "name":agent, "task":title, "status":"creating"}));
         }
+        block["subagent_action"] = json!("spawn_agent");
+        block["subagent_target"] = json!(labels.join("、").chars().take(160).collect::<String>());
+        block["subagents"] = json!(children);
     }
     let segment = display.supplement.lock().unwrap().clone();
     match display.send(block.clone(), None, segment.as_deref()).await {
@@ -374,6 +383,15 @@ pub(crate) async fn start(id: &str, name: &str, arguments: &Value) -> Option<Cal
 pub(crate) async fn finish(call: Option<Call>, result: &str, success: bool) {
     if let Some(mut call) = call {
         call.block["status"] = json!(if success { "succeeded" } else { "failed" });
+        let detached = call.block["tool_name"] == "spawn_async_subagent";
+        if let Some(children) = call.block.get_mut("subagents").and_then(Value::as_array_mut) {
+            let report = serde_json::from_str::<Value>(result).unwrap_or_default();
+            for (index, child) in children.iter_mut().enumerate() {
+                child["status"] = json!(if !success || report["parallel_agents"]["results"][index]["success"] == false {
+                    "failed"
+                } else if detached { "running" } else { "completed" });
+            }
+        }
         call.block["result"] = bounded(&json!(result));
         call.block["finished_at"] = json!(now());
         if let Err(error) = call
@@ -491,6 +509,8 @@ mod tests {
         let block = &rows[0]["org.agentteams.run"]["blocks"][0];
         assert_eq!(block["subagent_action"], "spawn_agent");
         assert_eq!(block["subagent_target"], "researcher · 扫描目录");
+        assert_eq!(block["subagents"][0], json!({"id":"child-1", "name":"researcher", "task":"扫描目录", "status":"creating"}));
+        assert_eq!(rows[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]["subagents"][0]["status"], "completed");
         assert_eq!(rows[1]["m.new_content"]["org.agentteams.run"]["blocks"][0]["subagent_target"],
                    block["subagent_target"]);
     }
@@ -514,6 +534,7 @@ mod tests {
         let display = Arc::new(Display {
             context,
             run_id: "own-run".into(),
+            child_count: AtomicUsize::new(0),
             published: AtomicBool::new(false),
             phase_complete: AtomicBool::new(false),
             supplement: Mutex::new(None),
