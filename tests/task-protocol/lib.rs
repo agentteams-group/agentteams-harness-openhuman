@@ -138,7 +138,9 @@ sys.path.insert(0,str(base))
 spec=importlib.util.spec_from_file_location('binding_fixture',base/'task_native.py')
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 request=json.load(sys.stdin)
-if request['operation']=='prepare_event' and request['event']['kind']=='main_task_ready':
+if request['operation']=='task' and request['arguments'].get('action')=='invalid':
+ print(json.dumps({{'ok': False, 'effect':'none', 'error':'invalid_task_arguments'}}));sys.exit()
+if request['operation']=='prepare_event' and request['event'].get('id')=='a'*32:
  print(json.dumps({{'completion':'main'}}));sys.exit()
 def call(arguments):
  if arguments['action']=='complete':
@@ -162,7 +164,7 @@ async def notify(event,native,action):
  if native == '$settled-plan': return {{'active':False,'settled':True}}
  if native == '$unverified-plan': return {{'active':False}}
  assert native == '$handoff', 'Execution assignments must go directly to Task begin'
- return {{'active':True,'pending_task_ids':['main']}}
+ return {{'active':True,'pending_task_ids':['main','second-pending']}}
 def get(route):
  if route=='tasks/room-context?roomId=%21bound%3Atest':
   return {{'taskId':'bound-main','teamId':'team'}}
@@ -250,10 +252,36 @@ except Exception as error:
             sender: "@manager:test".into(),
         };
         native::scope(&handoff, "leader-session", async {
+            let mut history = vec![];
+            native::prepare(&mut history).await.unwrap();
+            assert!(history.iter().any(|msg| msg.role == "system"
+                && ["second-pending", "main", "overview", "nodes", "dependsOn"]
+                    .iter().all(|field| msg.content.contains(field))));
             assert!(!native::allowed_tool("shell"));
         })
         .await
         .unwrap();
+
+        for (id, kind, failed) in [
+            ("$close-limit", "handoff", true),
+            ("$close-review", "task_submitted", false),
+            ("$close-breaker", "main_task_ready", false),
+        ] {
+            native::register(id, json!({"teamharness_coordination":{
+                "id":"a".repeat(32),"kind":kind,"main_task_id":"main"}}));
+            let msg = ChannelMessage {
+                id: id.into(), reply_target: "!room:test".into(), sender: "@leader:test".into(),
+            };
+            let response = native::scope_reply(&msg, "leader-session", async {
+                assert!(native::TaskTool.execute(json!({"action":"invalid"})).await?.is_error);
+                if failed { anyhow::bail!("iteration limit") }
+                Ok("interrupted".to_owned())
+            }).await;
+            assert_eq!(response.is_err(), failed);
+            let path = root.path().join("retry");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), id);
+            std::fs::remove_file(path).unwrap();
+        }
 
         for (id, answer, receipt, retry) in [
             ("$close-report", "report", false, false),
@@ -293,6 +321,7 @@ except Exception as error:
             native::prepare(&mut history).await.unwrap();
             assert!(history.iter().any(|message| message.content.contains("bound-main")));
             assert!(native::allowed_tool("shell"));
+            assert!(!history.iter().any(|msg| msg.content.contains("second-pending")));
         }).await.unwrap();
         std::env::remove_var("AGENTTEAMS_CONTROLLER_URL");
 
