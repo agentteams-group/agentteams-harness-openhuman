@@ -242,6 +242,12 @@ pub(crate) async fn prepare(history: &mut Vec<ChatMessage>) -> anyhow::Result<()
         return Ok(());
     };
     let context = turn.context.lock().unwrap().clone();
+    if let Some(ids) = context["planning"].as_array() {
+        history.push(ChatMessage::system(format!(
+            "Pending taskIds for this handoff only: {}. For each ID, use task with action=get to read its requirements, then action=plan with that exact taskId, overview and nodes. Supply nodes as a JSON array of objects with id, assignedTo, spec and dependsOn. Encode required ordering as dependencies. Check each plan receipt before finishing.",
+            json!(ids)
+        )));
+    }
     if let Some(fact) = context["fact"].as_str() {
         let projected = bridge(json!({"operation":"model_context","context":context["context"]})).await?;
         history.push(ChatMessage::system(format!(

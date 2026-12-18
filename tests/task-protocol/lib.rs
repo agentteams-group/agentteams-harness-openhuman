@@ -164,7 +164,7 @@ async def notify(event,native,action):
  if native == '$settled-plan': return {{'active':False,'settled':True}}
  if native == '$unverified-plan': return {{'active':False}}
  assert native == '$handoff', 'Execution assignments must go directly to Task begin'
- return {{'active':True,'pending_task_ids':['main']}}
+ return {{'active':True,'pending_task_ids':['main','second-pending']}}
 def get(route):
  if route=='tasks/room-context?roomId=%21bound%3Atest':
   return {{'taskId':'bound-main','teamId':'team'}}
@@ -252,6 +252,11 @@ except Exception as error:
             sender: "@manager:test".into(),
         };
         native::scope(&handoff, "leader-session", async {
+            let mut history = vec![];
+            native::prepare(&mut history).await.unwrap();
+            assert!(history.iter().any(|msg| msg.role == "system"
+                && ["second-pending", "main", "overview", "nodes", "dependsOn"]
+                    .iter().all(|field| msg.content.contains(field))));
             assert!(!native::allowed_tool("shell"));
         })
         .await
@@ -316,6 +321,7 @@ except Exception as error:
             native::prepare(&mut history).await.unwrap();
             assert!(history.iter().any(|message| message.content.contains("bound-main")));
             assert!(native::allowed_tool("shell"));
+            assert!(!history.iter().any(|msg| msg.content.contains("second-pending")));
         }).await.unwrap();
         std::env::remove_var("AGENTTEAMS_CONTROLLER_URL");
 
