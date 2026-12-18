@@ -11,6 +11,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt;
 
 static NOTIFICATIONS: Lazy<Mutex<HashMap<String, Value>>> =
@@ -23,6 +24,7 @@ struct NativeTurn {
     room: String,
     session: String,
     coordination: Value,
+    rejected: AtomicBool,
     turn_id: String,
     carrier: HashMap<String, String>,
 }
@@ -181,6 +183,7 @@ pub(crate) async fn scope<F: Future>(
         room: msg.reply_target.clone(),
         session: session.to_owned(),
         coordination,
+        rejected: AtomicBool::new(false),
         turn_id: uuid::Uuid::new_v4().to_string(),
         carrier,
     });
@@ -195,19 +198,22 @@ pub(crate) async fn scope_reply(
     future: impl Future<Output = anyhow::Result<String>>,
 ) -> anyhow::Result<String> {
     scope(msg, session, async {
-        let answer = future.await?;
-        if matches!(answer.trim(), "" | "NO_REPLY") {
-            let control = CURRENT.with(|turn| turn.coordination.clone());
-            if control["kind"] == "main_task_ready" {
-                // A valid completion may intentionally have no public text.
-                if completed().is_none() {
-                    bridge(json!({"operation":"admit_event","action":"retry",
-                        "eventId":control["id"],"nativeEventId":msg.id})).await?;
-                }
-                return Ok(String::new());
-            }
+        let answer = future.await;
+        let (control, rejected) = CURRENT.with(|turn| {
+            (turn.coordination.clone(), turn.rejected.load(Ordering::Acquire))
+        });
+        let silent_close = control["kind"] == "main_task_ready"
+            && answer.as_ref().is_ok_and(|text| matches!(text.trim(), "" | "NO_REPLY"));
+        // Recheck the original phase once the turn ends. Core owns the
+        // pending-state check, delivery identity and bounded retry budget.
+        if (rejected || silent_close) && completed().is_none()
+            && matches!(control["kind"].as_str(), Some("handoff" | "task_submitted" | "main_task_ready"))
+        {
+            bridge(json!({"operation":"admit_event","action":"retry",
+                "eventId":control["id"],"nativeEventId":msg.id})).await?;
         }
-        Ok(answer)
+        if silent_close { return Ok(String::new()); }
+        answer
     }).await?
 }
 
@@ -483,6 +489,7 @@ impl Tool for TaskTool {
         if let Some(target) = super::task_recovery::handoff_target() {
             context["handoffTarget"] = target;
         }
+        turn.rejected.store(false, Ordering::Release);
         let outcome =
             bridge(json!({"operation":"task","arguments":arguments,"context":context})).await?;
         {
@@ -506,6 +513,7 @@ impl Tool for TaskTool {
             }
         }
         if outcome["effect"] == "none" && outcome["ok"] == false {
+            turn.rejected.store(true, Ordering::Release);
             return Ok(ToolResult::error(outcome.to_string()));
         }
         let result = bridge(json!({"operation":"model_result","outcome":outcome})).await?;
