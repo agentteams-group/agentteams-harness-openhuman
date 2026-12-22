@@ -98,7 +98,7 @@ pub(crate) async fn scope<F: Future>(
     future: F,
 ) -> anyhow::Result<F::Output> {
     let role = std::env::var("AGENTTEAMS_AGENT_ROLE").unwrap_or_else(|_| "worker".to_owned());
-    let mut context = json!({"role":role,"sourceEvent":msg.id,"sources":[]});
+    let mut context = json!({"role":role,"sourceEvent":msg.id,"sourceRoom":msg.reply_target,"sources":[]});
     let meta = NOTIFICATIONS.lock().unwrap().remove(&msg.id);
     context["actor"] = meta.as_ref().map(|value| value["agent_matrix_user_id"].clone()).unwrap_or(Value::Null);
     let coordination = meta
