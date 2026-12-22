@@ -114,6 +114,9 @@ RUN git -C /build/openhuman-src apply /tmp/matrix-media.patch
 COPY patches/matrix-child.patch /tmp/matrix-child.patch
 RUN git -C /build/openhuman-src apply /tmp/matrix-child.patch
 
+COPY patches/assistant-topics.patch /tmp/assistant-topics.patch
+RUN git -C /build/openhuman-src apply /tmp/assistant-topics.patch
+
 WORKDIR /build/openhuman-src
 
 # Build with channel-matrix feature enabled (native Matrix support).

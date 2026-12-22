@@ -121,9 +121,19 @@ async fn inputs<'a>(
     until: Option<&str>,
 ) -> Result<Value, &'static str> {
     let mut events = Vec::new();
+    let mut owner = None;
+    let mut checked = false;
     for raw in raw_events {
         let event: Value = serde_json::from_str(raw).map_err(|_| "invalid native event")?;
-        if let Some(item) = classify(channel, target, account, room, &event)? {
+        if !checked && room != target && event["type"] == "m.room.message" && event["sender"] != account.as_str() {
+            owner = channel.topic_owner(room.as_str(), account.as_str()).await?;
+            checked = true;
+        }
+        let private_target = if let Some(id) = owner.as_ref() {
+            if event["sender"] != id.as_str() { continue; }
+            room
+        } else { target };
+        if let Some(item) = classify(channel, private_target, account, room, &event)? {
             events.push(item);
         }
         if until.is_some() && event["event_id"].as_str() == until {

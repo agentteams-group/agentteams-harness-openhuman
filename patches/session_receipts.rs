@@ -206,3 +206,50 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+// Only a controller-created room whose creator and metadata author match
+// the current assistant can override ordinary mention gating.
+pub(crate) fn topic_owner(events: &[serde_json::Value], own: &str, manager: bool) -> Result<Option<String>, &'static str> {
+    let state = |kind: &str| events.iter().find(|e| e["type"] == kind && e["state_key"] == "");
+    let Some(meta) = state("room.meta") else { return Ok(None) };
+    let content = &meta["content"];
+    let owner = match content["roomKind"].as_str() {
+        Some("assistant_topic") => {
+            if content["assistantId"] != own || content["conversationId"].as_str().unwrap_or_default().is_empty() {
+                return Err("invalid assistant topic");
+            }
+            &content["ownerId"]
+        }
+        Some("direct_room") if manager && content["managerName"].is_string() => {
+            if content["manager"]["userId"] != own { return Err("wrong manager") }
+            &content["admin"]["userId"]
+        }
+        _ => return Ok(None),
+    };
+    if meta["sender"] != own || !state("m.room.create").is_some_and(|e| e["sender"] == own) {
+        return Err("untrusted topic creator");
+    }
+    let owner = owner.as_str().filter(|id| id.starts_with('@') && *id != own).ok_or("missing topic owner")?;
+    Ok(Some(owner.to_owned()))
+}
+
+pub(crate) fn topic_file(room: &str, ext: &str) -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("AGENTTEAMS_CONTEXT_DIR")?;
+    Some(Path::new(&root).join(format!("{:x}.{ext}", Sha256::digest(room))))
+}
+
+#[test]
+fn topic_requires_creator_and_assistant_identity() {
+    use serde_json::json;
+    let mut events = vec![
+        json!({"type":"m.room.create","state_key":"","sender":"@m:s"}),
+        json!({"type":"room.meta","state_key":"","sender":"@m:s","content":{
+            "roomKind":"assistant_topic","assistantId":"@m:s","conversationId":"q","ownerId":"@a:s"}})
+    ];
+    assert_eq!(topic_owner(&events, "@m:s", false), Ok(Some("@a:s".to_owned())));
+    assert!(topic_owner(&events, "@other:s", true).is_err());
+    events[0]["sender"] = json!("@a:s");
+    assert!(topic_owner(&events, "@m:s", true).is_err());
+    events.remove(1);
+    assert_eq!(topic_owner(&events, "@m:s", true), Ok(None));
+}
