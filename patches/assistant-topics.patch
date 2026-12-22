@@ -1,0 +1,147 @@
+diff --git a/src/openhuman/channels/providers/matrix.rs b/src/openhuman/channels/providers/matrix.rs
+index 4daeb86..1580781 100644
+--- a/src/openhuman/channels/providers/matrix.rs
++++ b/src/openhuman/channels/providers/matrix.rs
+@@ -91,6 +91,31 @@ struct RoomAliasResponse {
+ }
+
+ impl MatrixChannel {
++    async fn topic_owner(&self, room: &str, own: &str) -> Result<Option<String>, &'static str> {
++        use crate::openhuman::channels::session_receipts::{topic_file, topic_owner};
++        if !matches!(std::env::var("AGENTTEAMS_AGENT_ROLE").as_deref(), Ok("manager" | "leader" | "team_leader")) {
++            return Ok(None);
++        }
++        let url = format!("{}/_matrix/client/v3/rooms/{}/state",
++                          self.homeserver.trim_end_matches('/'), urlencoding::encode(room));
++        let events = self.http_client.get(url).bearer_auth(&self.access_token)
++            .timeout(std::time::Duration::from_secs(5)).send().await
++            .and_then(|response| response.error_for_status()).map_err(|_| "room state unavailable")?
++            .json::<Vec<serde_json::Value>>().await.map_err(|_| "invalid room state")?;
++        let owner = topic_owner(&events, own, Self::agentteams_manager())?;
++        if let Some(id) = owner.as_ref() {
++            let file = topic_file(room, "topic").ok_or("missing room state path")?;
++            match std::fs::read_to_string(&file) {
++                Ok(previous) if &previous == id => (),
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
++                    std::fs::write(file, id).map_err(|_| "cannot cache room identity")?;
++                }
++                _ => return Err("topic owner changed"),
++            }
++        }
++        Ok(owner)
++    }
++
+     async fn direct_members(&self, room: &str, own: &str, sender: &str) -> bool {
+         let url = format!(
+             "{}/_matrix/client/v3/rooms/{}/joined_members",
+@@ -653,7 +678,9 @@ impl Channel for MatrixChannel {
+
+     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+         let client = self.matrix_client().await?;
+-        let target_room_id = if Self::agentteams_manager() && message.recipient.starts_with('!') {
++        let target_room_id = if message.recipient.starts_with('!') && (Self::agentteams_manager()
++            || crate::openhuman::channels::session_receipts::topic_file(&message.recipient, "topic")
++                .is_some_and(|path| path.is_file())) {
+             message.recipient.clone()
+         } else {
+             self.target_room_id().await?
+@@ -855,7 +882,16 @@ impl Channel for MatrixChannel {
+                     }
+                     crate::openhuman::channels::task_recovery::wait_ready().await;
+                 }
++                let topic = if coordination_body.is_none() && event.sender != my_user_id
++                        && room.room_id().as_str() != target_room.as_str() {
++                    match channel.topic_owner(room.room_id().as_str(), my_user_id.as_str()).await {
++                        Ok(Some(owner)) if owner == event.sender.as_str() => true,
++                        Ok(None) => false,
++                        _ => return,
++                    }
++                } else { false };
+                 if !managed
++                    && !topic
+                     && !manager
+                     && coordination_body.is_none()
+                     && room.room_id().as_str() != target_room.as_str()
+@@ -872,13 +908,13 @@ impl Channel for MatrixChannel {
+                     && !MatrixChannel::agentteams_sender_allowed(
+                         &allowed_users,
+                         &sender,
+-                        room.room_id().as_str() == target_room.as_str(),
++                        topic || room.room_id().as_str() == target_room.as_str(),
+                     )
+                 {
+                     return;
+                 }
+
+-                if manager
++                if manager && !topic
+                     && room.room_id().as_str() != target_room.as_str()
+                     && !event
+                         .content
+diff --git a/src/openhuman/channels/runtime/dispatch.rs b/src/openhuman/channels/runtime/dispatch.rs
+index 057a6aa..fbf1112 100644
+--- a/src/openhuman/channels/runtime/dispatch.rs
++++ b/src/openhuman/channels/runtime/dispatch.rs
+@@ -724,6 +724,50 @@ pub(crate) async fn process_channel_message(
+     ctx: Arc<ChannelRuntimeContext>,
+     msg: traits::ChannelMessage,
+ ) {
++    #[cfg(feature = "channel-matrix")]
++    if msg.channel == "matrix" {
++        use crate::openhuman::channels::session_receipts::topic_file;
++        if let Some(marker) = topic_file(&msg.reply_target, "topic").filter(|p| p.is_file()) {
++            if std::fs::read_to_string(&marker).ok().as_deref() != Some(msg.sender.as_str()) {
++                return;
++            }
++            let Ok(guard) = std::fs::OpenOptions::new().read(true).write(true).create(true)
++                .truncate(false).open(marker.with_extension("lock")) else { return };
++            // File locking spans the model turn and session persistence. The
++            // sidecar requires an exclusive lock to retire this room.
++            if guard.try_lock_shared().is_err() || marker.with_extension("retired").exists() {
++                return;
++            }
++            let key = conversation_history_key(&msg);
++            let managed = crate::openhuman::channels::task_recovery::get(&msg.id).is_some();
++            let Some(home) = std::env::var_os("AGENTTEAMS_WORKER_HOME") else { return };
++            let path = std::path::Path::new(&home).join("runtime/openhuman-topic-sessions")
++                .join(marker.with_extension("json").file_name().unwrap());
++            // Managed inputs already restore the room ledger and native checkpoint.
++            if !managed && path.is_file() {
++                let Ok(data) = std::fs::read(&path) else { return };
++                let Ok(turns) = serde_json::from_slice::<Vec<ChatMessage>>(&data) else { return };
++                ctx.conversation_histories.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), turns);
++            }
++            process_in_room(ctx.clone(), msg).await;
++            let saved = ctx.conversation_histories.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
++            if !managed {
++                if let Some(turns) = saved {
++                    let temp = path.with_extension("tmp");
++                    if std::fs::create_dir_all(path.parent().unwrap())
++                        .and_then(|_| std::fs::write(&temp, serde_json::to_vec(&turns).map_err(std::io::Error::other)?))
++                        .and_then(|_| std::fs::rename(&temp, &path)).is_err() {
++                        tracing::warn!("Could not persist assistant room history");
++                    }
++                }
++            }
++            return;
++        }
++    }
++    process_in_room(ctx, msg).await
++}
++
++async fn process_in_room(ctx: Arc<ChannelRuntimeContext>, msg: traits::ChannelMessage) {
+     println!(
+         "  💬 [{}] from {}: {}",
+         msg.channel,
+@@ -932,6 +976,11 @@ pub(crate) async fn process_channel_message(
+             system_prompt.push_str(&prompt);
+         }
+     }
++    #[cfg(feature = "channel-matrix")]
++    if msg.channel == "matrix" && std::env::var("AGENTTEAMS_AGENT_ROLE").as_deref() == Ok("manager")
++        && crate::openhuman::channels::session_receipts::topic_file(&msg.reply_target, "topic").is_some_and(|p| p.is_file()) {
++        system_prompt.push_str("\nVerified private Manager conversation. Use gateway-management here for credential setup. The Controller verifies the Matrix sender's admin/L1 permission.");
++    }
+     let mut history = vec![ChatMessage::system(&system_prompt)];
+     history.append(&mut prior_turns);
+     history.push(ChatMessage::user(&enriched_message));

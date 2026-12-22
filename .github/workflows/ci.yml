@@ -80,6 +80,7 @@ jobs:
           git -C native apply "$GITHUB_WORKSPACE/patches/worker-runtime-hot-reload.patch"
           git -C native apply "$GITHUB_WORKSPACE/patches/matrix-media.patch"
           git -C native apply "$GITHUB_WORKSPACE/patches/matrix-child.patch"
+          git -C native apply "$GITHUB_WORKSPACE/patches/assistant-topics.patch"
       - name: Verify native Matrix controls and tool cleanup
         working-directory: native
         run: |
