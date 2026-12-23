@@ -29,6 +29,6 @@ pub async fn prepare(content: &Value, room: &str, sender: &str, own: &str, event
     let task_id = if event["kind"] == "task_assigned" {
         Some(event["task_id"].as_str()?.to_owned())
     } else { None };
-    let assistant = event["kind"] == "assistant_digest";
+    let assistant = matches!(event["kind"].as_str(), Some("assistant_digest" | "task_persist"));
     Some(Notification { text, task_id, meta: packet["meta"].clone(), assistant })
 }

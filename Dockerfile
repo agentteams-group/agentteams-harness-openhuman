@@ -236,10 +236,10 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD curl -sf http://localhost:7788/health || exit 1
 
 COPY --from=agentteams-controller \
-    /opt/agentteams/agent/skills/worker-management/scripts/install-worker-skill.sh \
     /opt/agentteams/agent/skills/worker-management/scripts/safe-extract-worker-skill.py \
     /opt/agentteams/agent/skills/worker-management/scripts/push-worker-skills.sh \
     /opt/agentteams/agent/skills/worker-management/scripts/
+COPY --from=agentteams-controller /opt/agentteams/agent/skills/worker-management/references/skills-management.md /opt/agentteams/agent/skills/worker-management/references/
 
 COPY health_adapter.py /opt/agentteams/health_adapter.py
 RUN printf '#!/bin/sh\nexec python3 /opt/agentteams/health_adapter.py "$@"\n' > /opt/agentteams/harness-health \
