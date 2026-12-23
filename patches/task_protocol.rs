@@ -202,6 +202,9 @@ pub(crate) async fn scope_reply(
         let (control, rejected) = CURRENT.with(|turn| {
             (turn.coordination.clone(), turn.rejected.load(Ordering::Acquire))
         });
+        if control["kind"] == "task_persist" {
+            return answer.map(|text| inspection_reply(&text).to_owned());
+        }
         let silent_close = control["kind"] == "main_task_ready"
             && answer.as_ref().is_ok_and(|text| matches!(text.trim(), "" | "NO_REPLY"));
         // Recheck the original phase once the turn ends. Core owns the
@@ -217,8 +220,23 @@ pub(crate) async fn scope_reply(
     }).await?
 }
 
+fn inspection_reply(text: &str) -> &str {
+    match text.trim().split_once('\n') {
+        Some((header, message)) if header.trim() == "PUBLIC_REPLY" && message.trim() != "NO_REPLY" => message.trim(),
+        _ => "",
+    }
+}
+
+#[test]
+fn inspections_require_an_explicit_intervention() {
+    assert_eq!(inspection_reply("NO_REPLY"), "");
+    assert_eq!(inspection_reply("working"), "");
+    assert_eq!(inspection_reply("PUBLIC_REPLY\r\nNeeds review"), "Needs review");
+    assert_eq!(inspection_reply("PUBLIC_REPLY\nNO_REPLY"), "");
+}
+
 pub(crate) fn suppress_progress() -> bool {
-    CURRENT.try_with(|turn| turn.coordination["kind"] == "assistant_digest").unwrap_or(false)
+    CURRENT.try_with(|turn| matches!(turn.coordination["kind"].as_str(), Some("assistant_digest" | "task_persist"))).unwrap_or(false)
 }
 
 pub(crate) fn allowed_tool(name: &str) -> bool {
