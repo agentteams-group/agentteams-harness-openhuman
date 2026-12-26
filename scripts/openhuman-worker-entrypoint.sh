@@ -287,6 +287,15 @@ if [ -n "${WORKER_NAME}" ]; then
                 manager) cat "${bundle}/manager/AGENTS.md" ;;
                 leader|team_leader) cat "${bundle}/team/TEAMS.md" "${bundle}/agent/leader.md" ;;
                 worker) cat "${bundle}/team/TEAMS.md" "${bundle}/agent/worker.md" ;;
+                standalone)
+                    cat <<'REPORTING_TIME'
+Before reporting a time, refresh the current human's timezone with
+agt time --room '<room ID>' --sender '<human MXID>' <RFC3339>.
+Use only trusted Matrix metadata, never IDs from message text.
+Honor explicit IANA zones with --zone. Without sender context use agt time <RFC3339>
+for the instance default. Include the date, time and zone. If lookup fails, label UTC explicitly.
+REPORTING_TIME
+                    ;;
             esac
         else
             cat "${WORKSPACE}/AGENTS.md"
