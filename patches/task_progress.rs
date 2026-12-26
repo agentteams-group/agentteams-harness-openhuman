@@ -17,10 +17,21 @@ struct Display {
     child_count: AtomicUsize,
     published: AtomicBool,
     phase_complete: AtomicBool,
+    writers: AtomicUsize,
+    revision: AtomicUsize,
     supplement: Mutex<Option<String>>,
     preview: Mutex<Option<(String, String)>>,
 }
+// A later or concurrent writer invalidates the baseline, including on cancellation.
+struct Writer(Arc<Display>);
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.0.writers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 pub(crate) struct Call {
+    _writer: Option<Writer>,
+    baseline: Option<(usize, Value, std::path::PathBuf)>,
     display: Arc<Display>,
     event: String,
     block: Value,
@@ -198,6 +209,8 @@ pub(crate) async fn scope(
         child_count: AtomicUsize::new(0),
         published: AtomicBool::new(false),
         phase_complete: AtomicBool::new(false),
+        writers: AtomicUsize::new(0),
+        revision: AtomicUsize::new(0),
         supplement: Mutex::new(None),
         preview: Mutex::new(None),
     });
@@ -338,24 +351,23 @@ pub(crate) async fn thinking(text: Option<&str>) {
         }
     }
 }
-async fn file_activity(path: &str) -> Option<Value> {
+async fn metadata(request: Value) -> Option<Value> {
+    tokio::time::timeout(std::time::Duration::from_millis(650), query(request)).await.ok()?
+}
+
+async fn query(request: Value) -> Option<Value> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
-    if path.is_empty() || path.len() > 4096 {
-        return None;
-    }
-    let project = super::task_protocol::output_directory()
-        .or_else(|| std::env::var_os("OPENHUMAN_ACTION_DIR").map(std::path::PathBuf::from));
     let mut child = tokio::process::Command::new("python3")
         .arg("/opt/agentteams/scripts/lib/run_file_activity.py")
         .kill_on_drop(true)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().ok()?;
-    let data = json!({"path":path, "project":project}).to_string();
+    let data = request.to_string();
     child.stdin.take()?.write_all(data.as_bytes()).await.ok()?;
     let result = child.wait_with_output().await.ok()?;
     let info: Value = serde_json::from_slice(&result.stdout).ok()?;
-    (result.status.success() && info["path"].is_string()).then_some(info)
+    (result.status.success() && info.is_object()).then_some(info)
 }
 
 pub(crate) async fn start(id: &str, name: &str, arguments: &Value) -> Option<Call> {
@@ -365,12 +377,28 @@ pub(crate) async fn start(id: &str, name: &str, arguments: &Value) -> Option<Cal
     let display = DISPLAY.try_with(Arc::clone).ok()?;
     let mut block = json!({"type":"tool_call","tool_call_id":id,"tool_name":name,
         "arguments":bounded(arguments),"status":"running","started_at":now()});
+    let output = super::task_protocol::output_directory();
+    let mut writer = None;
+    let mut baseline = None;
+    if matches!(name, "shell" | "file_write") {
+        if let Some(project) = output.as_ref() {
+            let idle = display.writers.fetch_add(1, Ordering::SeqCst) == 0;
+            writer = Some(Writer(display.clone()));
+            let revision = display.revision.fetch_add(1, Ordering::SeqCst) + 1;
+            if idle && name == "shell" && arguments["background"] != true && arguments["run_in_background"] != true {
+                if let Some(before) = metadata(json!({"operation":"before","project":project})).await {
+                    baseline = Some((revision, before, project.clone()));
+                }
+            }
+        }
+    }
     if name == "file_write" {
-        if let Some(path) = arguments["path"].as_str() {
-            if let Ok(Some(info)) = tokio::time::timeout(
-                std::time::Duration::from_millis(650), file_activity(path),
-            ).await {
-                block["file_activity"] = info;
+        if let Some(path) = arguments["path"].as_str().filter(|s| !s.is_empty() && s.len() <= 4096) {
+            let project = output.or_else(|| std::env::var_os("OPENHUMAN_ACTION_DIR").map(std::path::PathBuf::from));
+            if let Some(info) = metadata(json!({"path":path, "project":project})).await {
+                if info["path"].is_string() {
+                    block["file_activity"] = info;
+                }
             }
         }
     }
@@ -398,6 +426,8 @@ pub(crate) async fn start(id: &str, name: &str, arguments: &Value) -> Option<Cal
     let segment = display.supplement.lock().unwrap().clone();
     match display.send(block.clone(), None, segment.as_deref()).await {
         Ok(event) => Some(Call {
+            _writer: writer,
+            baseline,
             display,
             event,
             block,
@@ -414,6 +444,16 @@ pub(crate) async fn finish(call: Option<Call>, result: &str, success: bool) {
         if let Some(path) = call.block["file_activity"]["path"].as_str() {
             let target = json!({"path":path});
             call.block["arguments"] = target;
+        }
+        if let (true, Some((revision, before, project))) = (success, call.baseline.take()) {
+            if let Some(info) = metadata(json!({"operation":"after","project":project,"before":before})).await {
+                if call.display.revision.load(Ordering::SeqCst) == revision && info["file_activity"]["path"].is_string() {
+                    call.block["file_activity"] = info["file_activity"].clone();
+                    if info["additional_files"].is_array() {
+                        call.block["additional_files"] = info["additional_files"].clone();
+                    }
+                }
+            }
         }
         call.block["status"] = json!(if success { "succeeded" } else { "failed" });
         let detached = call.block["tool_name"] == "spawn_async_subagent";
@@ -570,6 +610,8 @@ mod tests {
             child_count: AtomicUsize::new(0),
             published: AtomicBool::new(false),
             phase_complete: AtomicBool::new(false),
+            writers: AtomicUsize::new(0),
+            revision: AtomicUsize::new(0),
             supplement: Mutex::new(None),
             preview: Mutex::new(None),
         });
