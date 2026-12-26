@@ -25,6 +25,9 @@ mod openhuman {
             }
         }
         pub mod task_protocol {
+            pub(crate) fn output_directory() -> Option<std::path::PathBuf> {
+                None
+            }
             pub(crate) fn suppress_progress() -> bool {
                 false
             }
