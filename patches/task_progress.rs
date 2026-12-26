@@ -338,6 +338,26 @@ pub(crate) async fn thinking(text: Option<&str>) {
         }
     }
 }
+async fn file_activity(path: &str) -> Option<Value> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    if path.is_empty() || path.len() > 4096 {
+        return None;
+    }
+    let project = super::task_protocol::output_directory()
+        .or_else(|| std::env::var_os("OPENHUMAN_ACTION_DIR").map(std::path::PathBuf::from));
+    let mut child = tokio::process::Command::new("python3")
+        .arg("/opt/agentteams/scripts/lib/run_file_activity.py")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().ok()?;
+    let data = json!({"path":path, "project":project}).to_string();
+    child.stdin.take()?.write_all(data.as_bytes()).await.ok()?;
+    let result = child.wait_with_output().await.ok()?;
+    let info: Value = serde_json::from_slice(&result.stdout).ok()?;
+    (result.status.success() && info["path"].is_string()).then_some(info)
+}
+
 pub(crate) async fn start(id: &str, name: &str, arguments: &Value) -> Option<Call> {
     if super::task_protocol::suppress_progress() {
         return None;
@@ -345,6 +365,15 @@ pub(crate) async fn start(id: &str, name: &str, arguments: &Value) -> Option<Cal
     let display = DISPLAY.try_with(Arc::clone).ok()?;
     let mut block = json!({"type":"tool_call","tool_call_id":id,"tool_name":name,
         "arguments":bounded(arguments),"status":"running","started_at":now()});
+    if name == "file_write" {
+        if let Some(path) = arguments["path"].as_str() {
+            if let Ok(Some(info)) = tokio::time::timeout(
+                std::time::Duration::from_millis(650), file_activity(path),
+            ).await {
+                block["file_activity"] = info;
+            }
+        }
+    }
     if matches!(name, "spawn_worker_thread" | "spawn_subagent" | "spawn_async_subagent" | "spawn_parallel_agents")
         || name.starts_with("delegate_")
     {
@@ -382,6 +411,10 @@ pub(crate) async fn start(id: &str, name: &str, arguments: &Value) -> Option<Cal
 }
 pub(crate) async fn finish(call: Option<Call>, result: &str, success: bool) {
     if let Some(mut call) = call {
+        if let Some(path) = call.block["file_activity"]["path"].as_str() {
+            let target = json!({"path":path});
+            call.block["arguments"] = target;
+        }
         call.block["status"] = json!(if success { "succeeded" } else { "failed" });
         let detached = call.block["tool_name"] == "spawn_async_subagent";
         if let Some(children) = call.block.get_mut("subagents").and_then(Value::as_array_mut) {
