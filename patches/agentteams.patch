@@ -1569,7 +1569,7 @@ index 6a2c2f1..5aa0025 100644
 +#[cfg(feature = "channel-matrix")]
 +pub(crate) mod task_telemetry;
 diff --git a/src/openhuman/channels/providers/matrix.rs b/src/openhuman/channels/providers/matrix.rs
-index 1e343d5..d126994 100644
+index 1e343d5..274f49a 100644
 --- a/src/openhuman/channels/providers/matrix.rs
 +++ b/src/openhuman/channels/providers/matrix.rs
 @@ -1,9 +1,12 @@
@@ -1658,7 +1658,7 @@ index 1e343d5..d126994 100644
      fn normalize_optional_field(value: Option<String>) -> Option<String> {
          value
              .map(|entry| entry.trim().to_string())
-@@ -480,9 +549,107 @@ impl Channel for MatrixChannel {
+@@ -480,9 +549,120 @@ impl Channel for MatrixChannel {
          "matrix"
      }
  
@@ -1672,6 +1672,25 @@ index 1e343d5..d126994 100644
 +            matrix::{payload, Waiter},
 +            ApprovalResponse,
 +        };
++        // Retry the terminal PUT with the same transaction URL and body. A lost
++        // acknowledgement must not prompt the user or resolve the waiter again.
++        async fn send_terminal(request: reqwest::RequestBuilder) {
++            for delay in [250, 500] {
++                let Some(attempt) = request.try_clone() else {
++                    break;
++                };
++                match attempt.send().await {
++                    Ok(response)
++                        if response.status().is_server_error()
++                            || response.status() == reqwest::StatusCode::REQUEST_TIMEOUT => {}
++                    Err(error) if error.is_connect() || error.is_timeout() || error.is_request() => {}
++                    _ => return,
++                }
++                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
++            }
++            let _ = request.send().await;
++        }
++
 +        let room = if recipient.starts_with('!') {
 +            recipient.to_string()
 +        } else {
@@ -1709,18 +1728,13 @@ index 1e343d5..d126994 100644
 +            move || {
 +                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
 +                    runtime.spawn(async move {
-+                        let _ = client
-+                            .put(url)
-+                            .bearer_auth(token)
-+                            .json(&content)
-+                            .send()
-+                            .await;
++                        send_terminal(client.put(url).bearer_auth(token).json(&content)).await;
 +                    });
 +                }
 +            }
 +        };
 +        waiter.on_cancel = Some(Box::new(cancelled));
-+        let send = |status: &str| {
++        let card_request = |status: &str| {
 +            let mut approval = base.clone();
 +            approval["status"] = status.into();
 +            let content = serde_json::json!({
@@ -1736,9 +1750,8 @@ index 1e343d5..d126994 100644
 +                ))
 +                .bearer_auth(&self.access_token)
 +                .json(&content)
-+                .send()
 +        };
-+        if !matches!(send("pending").await, Ok(response) if response.status().is_success()) {
++        if !matches!(card_request("pending").send().await, Ok(response) if response.status().is_success()) {
 +            return ApprovalResponse::No;
 +        }
 +        let (decision, status) =
@@ -1751,7 +1764,7 @@ index 1e343d5..d126994 100644
 +                Err(_) => (ApprovalResponse::No, "expired"),
 +            };
 +        waiter.on_cancel = None;
-+        let _ = send(status).await;
++        send_terminal(card_request(status)).await;
 +        tracing::debug!(request_id = %waiter.id, status, "[matrix.approval] wait settled");
 +        decision
 +    }
@@ -1767,7 +1780,7 @@ index 1e343d5..d126994 100644
          let target_room: OwnedRoomId = target_room_id.parse()?;
  
          let mut room = client.get_room(&target_room);
-@@ -499,15 +666,41 @@ impl Channel for MatrixChannel {
+@@ -499,15 +679,41 @@ impl Channel for MatrixChannel {
              anyhow::bail!("Matrix room '{}' is not in joined state", target_room_id);
          }
  
@@ -1812,7 +1825,7 @@ index 1e343d5..d126994 100644
  
          let target_room: OwnedRoomId = target_room_id.parse()?;
          let my_user_id: OwnedUserId = match self.get_my_user_id().await {
-@@ -525,9 +718,55 @@ impl Channel for MatrixChannel {
+@@ -525,9 +731,55 @@ impl Channel for MatrixChannel {
          };
          let client = self.matrix_client().await?;
  
@@ -1869,7 +1882,7 @@ index 1e343d5..d126994 100644
  
          tracing::info!(
              "Matrix channel listening on room {} (configured as {})...",
-@@ -540,39 +779,139 @@ impl Channel for MatrixChannel {
+@@ -540,39 +792,139 @@ impl Channel for MatrixChannel {
              std::collections::HashSet::new(),
          )));
  
@@ -2018,7 +2031,7 @@ index 1e343d5..d126994 100644
                  if !MatrixChannel::has_non_empty_body(&body) {
                      return;
                  }
-@@ -581,27 +915,121 @@ impl Channel for MatrixChannel {
+@@ -581,27 +928,121 @@ impl Channel for MatrixChannel {
                  {
                      let mut guard = dedupe.lock().await;
                      let (recent_order, recent_lookup) = &mut *guard;
@@ -2146,10 +2159,10 @@ index 1e343d5..d126994 100644
          let sync_settings = SyncSettings::new().timeout(std::time::Duration::from_secs(30));
          client
 diff --git a/src/openhuman/channels/providers/matrix_tests.rs b/src/openhuman/channels/providers/matrix_tests.rs
-index aec8edd..0a98ca7 100644
+index aec8edd..fd84d6e 100644
 --- a/src/openhuman/channels/providers/matrix_tests.rs
 +++ b/src/openhuman/channels/providers/matrix_tests.rs
-@@ -1,5 +1,85 @@
+@@ -1,5 +1,91 @@
  use super::*;
  
 +#[test]
@@ -2183,6 +2196,7 @@ index aec8edd..0a98ca7 100644
 +        ("deny", ApprovalResponse::No, "rejected"),
 +    ] {
 +        let server = MockServer::start().await;
++        let first_receipt = std::sync::atomic::AtomicBool::new(true);
 +        Mock::given(method("PUT"))
 +            .and(header("authorization", "Bearer test-token"))
 +            .respond_with(move |request: &Request| {
@@ -2197,6 +2211,8 @@ index aec8edd..0a98ca7 100644
 +                    matrix::answer("!other:test", "@owner:test", &body);
 +                    matrix::answer("!room:test", "@intruder:test", &body);
 +                    matrix::answer("!room:test", "@owner:test", &body);
++                } else if first_receipt.swap(false, std::sync::atomic::Ordering::Relaxed) {
++                    return ResponseTemplate::new(503);
 +                }
 +                ResponseTemplate::new(200).set_body_json(serde_json::json!({"event_id": "$event"}))
 +            })
@@ -2220,7 +2236,10 @@ index aec8edd..0a98ca7 100644
 +            .await;
 +        assert_eq!(result, expected);
 +        let requests = server.received_requests().await.unwrap();
-+        assert_eq!(requests.len(), 2);
++        assert_eq!(requests.len(), 3);
++        assert_ne!(requests[0].url, requests[1].url);
++        assert_eq!(requests[1].url, requests[2].url);
++        assert_eq!(requests[1].body, requests[2].body);
 +        let pending: serde_json::Value = requests[0].body_json().unwrap();
 +        let receipt: serde_json::Value = requests[1].body_json().unwrap();
 +        assert_eq!(pending["org.agentteams.approval"]["status"], "pending");

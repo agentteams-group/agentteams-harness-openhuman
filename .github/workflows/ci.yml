@@ -96,6 +96,7 @@ jobs:
           cargo test --locked --lib --no-default-features --features channel-matrix channels::session_receipts::tests
           cargo test --locked --lib --no-default-features --features channel-matrix channels::matrix_direct::tests
           cargo test --locked --lib --no-default-features --features channel-matrix approval::matrix::tests
+          cargo test --locked --lib --no-default-features --features channel-matrix dashboard_approval_round_trip_uses_native_waiter_and_committed_receipt
           cargo test --locked --lib --no-default-features --features channel-matrix approval::hitl::tests
 
   image:
