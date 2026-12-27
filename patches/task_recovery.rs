@@ -1009,6 +1009,34 @@ async fn room_context(client: &Client, record: &Value, history: bool) -> Result<
     Ok(history)
 }
 
+fn reporting_hint(output: &str) -> String {
+    let zone = output.trim().strip_suffix(')').and_then(|line| {
+        if line.contains(['\r', '\n']) { return None; }
+        line.rsplit_once(" (").map(|(_, zone)| zone)
+    });
+    match zone.filter(|z| !z.is_empty() && z.len() <= 128 &&
+        z.bytes().all(|c| c.is_ascii_alphanumeric() || b"_+./-".contains(&c))) {
+        Some(zone) => format!("Current sender's verified reporting timezone for this turn: {zone}. Use this fresh lookup unless explicitly asked for another zone. Include the zone when reporting a time."),
+        None => "Sender timezone lookup failed. Label times UTC unless an explicit zone was requested.".into(),
+    }
+}
+
+// Read preferences for the admitted Matrix sender only. Never use IDs from the body.
+async fn reporting_time(room: &str, sender: &str) -> String {
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("/usr/local/bin/agt")
+            .args(["time", "--room", room, "--sender", sender])
+            .kill_on_drop(true)
+            .output(),
+    ).await;
+    match result {
+        Ok(Ok(output)) if output.status.success() =>
+            reporting_hint(std::str::from_utf8(&output.stdout).unwrap_or_default()),
+        _ => reporting_hint(""),
+    }
+}
+
 pub(crate) async fn admit_message(
     client: &Client,
     record: &Value,
@@ -1067,6 +1095,12 @@ pub(crate) async fn admit_message(
             prompt.push_str(&json!(previous).to_string());
         }
     }
+    let sender = record["input"]["sender"].as_str().ok_or("missing sender")?;
+    if room.starts_with('!') && sender.starts_with('@') && id.starts_with('$')
+        && record["input"]["content"]["org.agentteams.coordination"].is_null() {
+        prompt.push('\n');
+        prompt.push_str(&reporting_time(room, sender).await);
+    }
     prompt.push_str("\nNative Matrix input:\n");
     prompt.push_str(body);
     if leader_intake {
@@ -1075,10 +1109,7 @@ pub(crate) async fn admit_message(
     }
     let input = ChannelMessage {
         id: id.to_owned(),
-        sender: record["input"]["sender"]
-            .as_str()
-            .ok_or("missing sender")?
-            .to_owned(),
+        sender: sender.to_owned(),
         reply_target: room.to_owned(),
         content: prompt,
         channel: "matrix".into(),
@@ -1399,6 +1430,17 @@ pub(crate) fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reporting_time_uses_only_a_single_current_cli_zone() {
+        assert!(reporting_hint("2026-12-28T02:00:00+09:00 (Asia/Tokyo)\n").contains("Asia/Tokyo"));
+        let next = reporting_hint("2026-12-27T12:00:00-05:00 (America/New_York)");
+        assert!(next.contains("America/New_York") && !next.contains("Asia/Tokyo"));
+        for invalid in ["", "time (bad zone)", "time (Asia/Tokyo)\nother (UTC)", "time ()"] {
+            assert_eq!(reporting_hint(invalid), reporting_hint(""));
+            assert!(reporting_hint(invalid).contains("UTC"));
+        }
+    }
 
     #[test]
     fn recovered_task_carries_only_a_real_matrix_source() {

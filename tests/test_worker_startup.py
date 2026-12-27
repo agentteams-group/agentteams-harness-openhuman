@@ -10,6 +10,19 @@ import yaml
 source = (Path(__file__).parents[1] / 'scripts/openhuman-worker-entrypoint.sh').read_text()
 
 
+def test_standalone_workspace_resolves_current_human_reporting_time(tmp_path):
+    start = source.index('    write_member_prompt() {')
+    end = source.index('\n    # Channel turns load', start)
+    result = subprocess.run(['bash', '-e', '-c', source[start:end] + '\nwrite_member_prompt'],
+        text=True, capture_output=True, env={**os.environ, 'WORKSPACE': str(tmp_path),
+        'AGENTTEAMS_WORKSPACE_PROMPT': 'true', 'AGENTTEAMS_PLUGIN_DIR': str(tmp_path),
+        'NATIVE_WORKSPACE': str(tmp_path / 'workspace'), 'WORKER_CR_NAME': 'tester',
+        'NATIVE_ROLE': 'standalone', 'BRIDGE_ROOM_ID': '!room:test', 'BRIDGE_USER_ID': '@tester:test'})
+    assert result.returncode == 0, result.stderr
+    assert 'agt time --room' in result.stdout and '--sender' in result.stdout
+    assert 'trusted Matrix' in result.stdout
+
+
 def test_member_prompt_distinguishes_ordinary_workspace_from_prepared_task_output(tmp_path):
     (tmp_path / 'AGENTS.md').write_text('你是测试成员。')
     (tmp_path / 'SOUL.md').write_text('你使用中文沟通。')

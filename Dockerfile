@@ -135,7 +135,7 @@ FROM higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/golang:1.26-alpine AS 
 WORKDIR /build
 COPY --from=agentteams /agentteams-controller/ ./
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -o /out/agt ./cmd/agt && /out/agt assistant --help > /dev/null
+    CGO_ENABLED=0 go build -o /out/agt ./cmd/agt && /out/agt assistant --help > /dev/null && /out/agt time --help > /dev/null
 
 FROM debian:bookworm-slim AS runtime
 
