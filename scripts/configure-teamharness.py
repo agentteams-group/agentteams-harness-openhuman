@@ -58,9 +58,11 @@ def configure(workspace: Path, bundle: Path):
         for skill in skills:
             if role in skill['roles']:
                 shutil.copytree(bundle / skill['path'], native / 'skills' / skill['id'], dirs_exist_ok=True)
+    contract = (bundle / 'skills/team/task-management/SKILL.md').read_text()
+    if role in {'worker', 'remote-member'}:
+        contract = task_cli.worker_instructions(contract)
     with (native / 'SOUL.md').open('a') as prompt:
         prompt.write('\nUse your native task tool for Task operations. The task system prepares inputs, advances accepted dependencies and delivers results to the original conversation automatically. Preserve your assigned role; do not change Task metadata through shell uploads or send duplicate notifications. Use mcp_list_tools and mcp_call_tool only for your other configured MCP capabilities.\n')
-        contract = (bundle / 'skills/team/task-management/SKILL.md').read_text()
         prompt.write('\n' + (contract.partition('## Plan as Leader')[0] if role == 'manager' else contract) + '\n')
 
 
