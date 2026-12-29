@@ -30,7 +30,8 @@ def test_native_stdio_mapping_uses_the_projected_identity_and_role_skills(tmp_pa
     assert (tmp_path / 'workspace/shared').resolve() == tmp_path / 'shared'
     skills = {p.name for p in (tmp_path / 'workspace/skills').iterdir()}
     assert ('project-management' in skills) == (role == 'team_leader')
-    assert ('task-execution' in skills) == (role in {'worker', 'standalone'})
+    assert 'task-management' in skills
+    assert 'task-execution' not in skills
     assert ('resource-management' in skills) == (role == 'manager')
     assert 'mcp_call_tool' in (tmp_path / 'workspace/SOUL.md').read_text()
     public_schema = __import__('json').loads((tmp_path / '.agentteams/native-task-schema.json').read_text())
@@ -40,6 +41,10 @@ def test_native_stdio_mapping_uses_the_projected_identity_and_role_skills(tmp_pa
     assert ('submit' in actions) == (role in {'worker', 'standalone'})
     prompt = (tmp_path / 'workspace/SOUL.md').read_text()
     assert 'Use your native task tool' in prompt
+    if role in {'worker', 'standalone'}:
+        assert '## Execute as Worker' in prompt
+        assert '## Manager intake' not in prompt
+        assert '## Plan as Leader' not in prompt
     assert 'When Task instructions name taskflow' not in prompt
 
 def test_restarting_retains_worker_shared_artifacts_and_standard_role(tmp_path, monkeypatch):
@@ -51,7 +56,7 @@ def test_restarting_retains_worker_shared_artifacts_and_standard_role(tmp_path, 
         (tmp_path / 'config.toml').write_text('[channels_config.matrix]\nroom_id="!home:test"\n')
         config.configure(tmp_path, agentteams / 'plugins/teamharness')
         assert not (tmp_path / 'workspace/skills/resource-management').exists()
-        assert (tmp_path / 'workspace/skills/task-execution').is_dir()
+        assert (tmp_path / 'workspace/skills/task-management').is_dir()
         (tmp_path / 'workspace/shared/artifact.txt').write_text('persisted')
         assert (tmp_path / 'shared/artifact.txt').read_text() == 'persisted'
 
