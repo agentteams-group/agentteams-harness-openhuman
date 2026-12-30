@@ -29,7 +29,12 @@ def test_native_stdio_mapping_uses_the_projected_identity_and_role_skills(tmp_pa
     assert Path(server['env']['TEAMHARNESS_RUNTIME_CONFIG']) == tmp_path / 'runtime/runtime.yaml'
     assert (tmp_path / 'workspace/shared').resolve() == tmp_path / 'shared'
     skills = {p.name for p in (tmp_path / 'workspace/skills').iterdir()}
-    assert ('project-management' in skills) == (role == 'team_leader')
+    assert 'project-management' not in skills
+    contract = (tmp_path / 'workspace/skills/task-management/SKILL.md').read_text()
+    if (agentteams / 'plugins/teamharness/mcp/common/stage_task_skill.py').exists():
+        assert ('## Execute as Worker' in contract) == (role in {'worker', 'standalone'})
+        assert ('## Plan as Leader' in contract) == (role == 'team_leader')
+        assert ('## Manager intake' in contract) == (role == 'manager')
     assert 'task-management' in skills
     assert 'task-execution' not in skills
     assert ('resource-management' in skills) == (role == 'manager')
